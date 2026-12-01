@@ -24,6 +24,7 @@ from pathlib import Path
 import tvm_ffi
 
 from tvm_tirx import ir
+from tvm_tirx.ir import _prim_expr_overload
 
 from . import _ffi_api
 from .base import IRBuilder
@@ -85,6 +86,9 @@ class LineTraceScope:
         self.root_frame = sys._getframe(1)
         # Own one stable slot below any explicit with_loc scopes in the body.
         self.slot = _ffi_api.IRBuilderPushLoc(self.builder, ir.UnknownLoc())
+        # Let `bool(x == 0)` in traced user code raise instead of answering by identity.
+        traced = _prim_expr_overload._TRACED_USER_SOURCE  # pylint: disable=protected-access
+        traced.stack = [*getattr(traced, "stack", ()), self._is_user_source]
         try:
             if self._is_user_source(self.root_frame.f_code.co_filename):
                 if self.root_frame.f_trace is not None:
@@ -102,6 +106,8 @@ class LineTraceScope:
 
     def __exit__(self, *_):
         sys.settrace(self.previous_trace)
+        traced = _prim_expr_overload._TRACED_USER_SOURCE  # pylint: disable=protected-access
+        traced.stack = traced.stack[:-1]
         for frame, (trace, lines, opcodes) in self.saved_traces.items():
             frame.f_trace = trace
             frame.f_trace_lines = lines

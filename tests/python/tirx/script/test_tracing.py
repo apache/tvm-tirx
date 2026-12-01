@@ -289,6 +289,28 @@ def test_nested_trace_callback_failure_restores_outer_scope(monkeypatch):
     assert len(builder.get().body.seq) == 1
 
 
+def test_traced_python_if_on_symbolic_equality_raises():
+    # A traced `if tid == 0:` runs once at build time; answering it by object
+    # identity silently dropped (==) or unguarded (!=) the branch for all threads.
+    with IRBuilder() as builder:
+        with I.function_():
+            out = I.arg_("out", T.Tensor((1,), T.float32))
+            with T.launch_thread("threadIdx.x", 32) as tid:
+                with builder.line_trace_scope():
+                    for cond in (tid == 0, tid != 0, tid == T.int32(0)):
+                        with pytest.raises(ValueError, match="only known at runtime"):
+                            bool(cond)
+                    assert tid in [out, tid]  # identity between IR objects is kept
+                    with T.if_(tid == 0):
+                        with T.then_():
+                            T.tensor_store(out, [0], T.float32(1.0))
+                    T.ptx["bar.sync"](0, pred=(tid == 0))  # deferred `==` is a valid predicate
+    ifs = []
+    structural_walk(builder.get(), (ir.If, ifs.append))
+    assert len(ifs) == 1
+    assert any(isinstance(arg, ir.prim.EQ) for call in _calls(builder.get()) for arg in call.args)
+
+
 def test_shared_tensor_shapes_are_checked_by_compiled_host():
     import torch
 

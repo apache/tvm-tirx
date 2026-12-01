@@ -43,6 +43,7 @@ from tvm_tirx.backend.cuda.codegen.registry import register_codegen
 from tvm_tirx.backend.cuda.codegen.utils import parse_str
 from tvm_tirx.backend.cuda.op import cvta_generic_to_shared, func_call
 from tvm_tirx.ir import Call, CallEffectKind, IntImm, Op, StringImm, TensorLoad, const
+from tvm_tirx.ir._prim_expr_overload import EqualOp, NotEqualOp
 from tvm_tirx.ir.op import register_op_attr
 from tvm_tirx.ir.type import PrimType, PtrType
 from tvm_tirx.runtime import MemoryScope
@@ -662,6 +663,10 @@ def _coerce_pred(entry, pred):
     # than making every call site spell `T.bool(True)`.
     if isinstance(pred, bool):
         return const(pred, "bool")
+    # `x == y` / `x != y` stay deferred in Python (see EqualOp); materialize the
+    # comparison so `pred=(lane == 0)` is accepted like `pred=(lane < 1)`.
+    if isinstance(pred, EqualOp | NotEqualOp):
+        pred = pred.__tvm_ffi_object__()
     ty = getattr(pred, "ty", None)
     if isinstance(ty, PrimType) and ty.dtype in ("bool", "uint32", "int32"):
         return pred
