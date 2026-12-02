@@ -16,11 +16,14 @@
 # under the License.
 """Primitive-expression overloads for shared IR expressions."""
 
+import sys
+import threading
+
 from tvm_tirx.ir.location import UNKNOWN_LOC, Location
 
 from ..runtime import DataTypeCode
 from ._constant import const
-from .expr import Expr, TensorRegion, is_prim_expr
+from .expr import Expr, FloatImm, IntImm, TensorRegion, is_prim_expr
 from .prim import _ffi_api as _prim_ffi_api
 from .type import PrimType
 
@@ -246,6 +249,46 @@ class ExprOp:
         return _prim_ffi_api._cast(self, dtype, loc)  # type: ignore
 
 
+# Source predicates of the active `IRBuilder.line_trace_scope`s on this thread,
+# innermost last. Each tells whether a Python file is the user program being
+# traced (as opposed to TIRx or another excluded implementation directory).
+_TRACED_USER_SOURCE = threading.local()
+
+
+def _in_traced_user_code() -> bool:
+    """Whether the frame that called ``bool()`` is user code under a line trace."""
+    checks = getattr(_TRACED_USER_SOURCE, "stack", None)
+    if not checks:
+        return False
+    frame = sys._getframe(1)  # pylint: disable=protected-access
+    while frame is not None and frame.f_code.co_filename == __file__:
+        frame = frame.f_back
+    return frame is not None and checks[-1](frame.f_code.co_filename)
+
+
+def _deferred_equal_as_bool(a, b, loc: Location, op: str = "==") -> bool:
+    """Decide ``bool(a == b)`` for a deferred ``==`` / ``!=``.
+
+    Python equality between IR objects is identity, which keeps ``var in [...]``,
+    dict lookups and "is it provably 1?" shortcuts in compiler code working. A
+    traced program, however, runs its Python ``if`` once while it is built, so
+    there ``if x == 0:`` on a symbolic ``x`` would silently take one branch for
+    every thread. In traced user code, a comparison against a literal must
+    therefore fold to a constant, and raises otherwise.
+    """
+    literal = int | float | IntImm | FloatImm
+    if (isinstance(a, literal) or isinstance(b, literal)) and _in_traced_user_code():
+        folded = _prim_ffi_api._OpEQ(a, b, loc)  # type: ignore
+        if isinstance(folded, IntImm):
+            return bool(folded.value)
+        raise ValueError(
+            f"Cannot convert `{a} {op} {b}` to a Python bool: its value is only known at "
+            "runtime, but a Python `if` runs once while the program is traced. Use "
+            "`T.if_(...)` (or a select / predicate) to branch at runtime."
+        )
+    return a.same_as(b)
+
+
 class EqualOp(ExprOp):
     """Deferred equal operator.
 
@@ -275,7 +318,7 @@ class EqualOp(ExprOp):
         self.loc = loc
 
     def __nonzero__(self) -> bool:
-        return self.a.same_as(self.b)
+        return _deferred_equal_as_bool(self.a, self.b, self.loc)
 
     def __bool__(self) -> bool:
         return self.__nonzero__()
@@ -321,7 +364,7 @@ class NotEqualOp(ExprOp):
         self.loc = loc
 
     def __nonzero__(self) -> bool:
-        return not self.a.same_as(self.b)
+        return not _deferred_equal_as_bool(self.a, self.b, self.loc, "!=")
 
     def __bool__(self) -> bool:
         return self.__nonzero__()
