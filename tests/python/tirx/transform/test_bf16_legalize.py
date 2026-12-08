@@ -589,6 +589,37 @@ def test_bf16_reduce_wont_legalize():
     tvm_tirx.ir.assert_structural_equal(after_storage, BindTarget(target)(after_storage_legalize()))
 
 
+def test_bf16_legalize_keeps_dltensor_dtype():
+    """The dtype argument of stack_make_dltensor describes the tensor and stays bfloat16."""
+
+    def get_module(ptr_dtype):
+        @I.ir_module
+        class Module:
+            @T.function
+            def main(A: T.handle(ptr_dtype)):
+                T.evaluate(
+                    T.call_cpacked(
+                        "consume",
+                        T.stack_make_dltensor(
+                            A,
+                            T.stack_make_shape(16),
+                            T.reinterpret(T.uint64(0), ty="handle"),
+                            T.uint32(1),
+                            T.bfloat16(0.0),
+                            0,
+                        ),
+                    )
+                )
+
+        return BindTarget(Target("llvm"))(Module)
+
+    before = get_module("bfloat16")
+    after_compute = tvm_tirx.tirx.transform.BF16ComputeLegalize()(before)
+    tvm_tirx.ir.assert_structural_equal(after_compute, before)
+    after_storage = tvm_tirx.tirx.transform.BF16StorageLegalize()(after_compute)
+    tvm_tirx.ir.assert_structural_equal(after_storage, get_module("uint16"))
+
+
 if __name__ == "__main__":
     test_bf16_storage_compute_scope_will_legalize()
     test_bf16_storage_compute_scope_wont_legalize()

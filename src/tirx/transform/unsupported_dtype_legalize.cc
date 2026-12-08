@@ -27,6 +27,7 @@
 #include <tvm/ir/expr.h>
 #include <tvm/ir/function.h>
 #include <tvm/ir/prim/op.h>
+#include <tvm/tirx/op/abi.h>
 #include <tvm/tirx/op/gpu.h>
 #include <tvm/tirx/op/memory.h>
 #include <tvm/tirx/stmt_functor.h>
@@ -152,6 +153,23 @@ class FP8ComputeLegalizePlanner : public ComputeLegalizePlanner {
     }                                                                               \
   }
 
+// The dtype argument of stack_make_dltensor carries the DLTensor's dtype in its type only:
+// keep it, or the DLTensor would describe FP32 or uint16 data.
+template <typename Mutator>
+UnchangedOr<Expr> MutateKeepingDLTensorDType(Mutator* mutator, const CallObj* op) {
+  constexpr size_t kDTypeArg = 4;
+  ffi::Array<Expr> args;
+  bool changed = false;
+  for (size_t i = 0; i < op->args.size(); ++i) {
+    Expr arg =
+        i == kDTypeArg ? op->args[i] : mutator->Mutate(op->args[i]).ValueOrUnchanged(op->args[i]);
+    changed |= !arg.same_as(op->args[i]);
+    args.push_back(arg);
+  }
+  if (!changed) return ffi::Unchanged();
+  return Call(op->ty, op->op, args, op->attrs, op->ty_args, op->loc);
+}
+
 // NOTE: Legalize the FP8/BF16 computations
 // to floating point computations and only keeps the
 // fp8/bf16 storage which can further be legalized by FP8/BF16StorageLegalizer
@@ -246,6 +264,9 @@ class ComputeLegalizer : public StmtExprMutator {
   }
 
   UnchangedOr<Expr> Mutate_(const CallObj* op, InplaceMode inplace_mode) final {
+    if (op->op.same_as(tirx::stack_make_dltensor_op())) {
+      return MutateKeepingDLTensorDType(this, op);
+    }
     if (op->op.same_as(tirx::gpu_thread_allreduce_op())) {
       return LegalizeThreadAllreduce(op);
     }
@@ -612,6 +633,9 @@ class StorageLegalizer : public StmtExprMutator {
   }
 
   UnchangedOr<Expr> Mutate_(const CallObj* op, InplaceMode inplace_mode) final {
+    if (op->op.same_as(tirx::stack_make_dltensor_op())) {
+      return MutateKeepingDLTensorDType(this, op);
+    }
     if (op->op.same_as(tirx::alloc_tensor_op()) || op->op.same_as(tirx::decl_tensor_op())) {
       Call call = StmtExprMutator::Mutate_(op, inplace_mode)
                       .ValueOrUnchanged(ffi::GetRef<Expr>(op))
