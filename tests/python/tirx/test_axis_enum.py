@@ -69,3 +69,30 @@ def test_axis_runtime_only_import():
         env=env,
         check=True,
     )
+
+
+def test_axis_get_registers_names_from_threads():
+    # Unknown names are registered on first use. Registering them from several threads at once
+    # used to corrupt the shared registry; run in a subprocess so that a crash fails this test.
+    code = """
+import threading
+from tvm_tirx.tirx.layout import Axis
+
+threads, names = 8, 3000
+barrier = threading.Barrier(threads)
+results = [None] * threads
+
+def work(t):
+    barrier.wait()
+    results[t] = [Axis.get(f"axis_enum_thread_{t}_{i}") for i in range(names)]
+
+workers = [threading.Thread(target=work, args=(t,)) for t in range(threads)]
+for worker in workers:
+    worker.start()
+for worker in workers:
+    worker.join()
+for t in range(threads):
+    for i, axis in enumerate(results[t]):
+        assert axis.same_as(Axis.get(f"axis_enum_thread_{t}_{i}"))
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=300)
