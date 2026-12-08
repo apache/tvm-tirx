@@ -23,6 +23,8 @@
 #include <tvm/ffi/extra/serialization.h>
 #include <tvm/ffi/reflection/enum_def.h>
 
+#include <mutex>
+
 #include "utils.h"
 
 namespace tvm {
@@ -83,16 +85,32 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .def("tirx.AxisGet", [](ffi::String name) -> Axis { return Axis::Get(name); });
 }
 
-// Axis
-Axis Axis::Get(const ffi::String& name) {
-  const ffi::EnumState& state = AxisEnumState();
-  auto existing = state->indexes.Get(ffi::Any(name));
-  if (!existing) {
-    refl::EnumDef<AxisObj>(name.c_str());
-    existing = state->indexes.Get(ffi::Any(name));
+// Looks axes up by name and registers unknown names on first use. Passes may call Axis::Get on
+// several threads at once, so the lookup and the registration happen under one lock.
+class AxisRegistry {
+ public:
+  static AxisRegistry* Global() {
+    static auto* registry = new AxisRegistry();
+    return registry;
   }
-  return existing.value().as_or_throw<Axis>();
-}
+
+  Axis GetOrCreate(const ffi::String& name) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const ffi::EnumState& state = AxisEnumState();
+    auto existing = state->indexes.Get(ffi::Any(name));
+    if (!existing) {
+      refl::EnumDef<AxisObj>(name.c_str());
+      existing = state->indexes.Get(ffi::Any(name));
+    }
+    return existing.value().as_or_throw<Axis>();
+  }
+
+ private:
+  std::mutex mutex_;
+};
+
+// Axis
+Axis Axis::Get(const ffi::String& name) { return AxisRegistry::Global()->GetOrCreate(name); }
 
 TVM_FFI_STATIC_INIT_BLOCK() { refl::EnumDef<AxisObj>("m").set_attr("thread", false); }
 }  // namespace tirx
