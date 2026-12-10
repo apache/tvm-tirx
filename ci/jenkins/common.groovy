@@ -24,11 +24,17 @@ image_platforms = [ci_arm: 'ARM', ci_cpu: 'CPU', ci_gpu: 'GPU', ci_extra: 'EXTRA
 enable_docker_hub_cache = true
 max_time = 180
 // Temporarily bypass image sccache wrappers and inherited compiler launchers.
-docker_run = 'ci/jenkins/docker/bash.sh --env CI --env PLATFORM --env TEST_STEP_NAME' +
+docker_run_options = '--env CI --env PLATFORM --env TEST_STEP_NAME' +
   ' --env CC=/usr/bin/gcc --env CXX=/usr/bin/g++' +
   ' --env CMAKE_C_COMPILER_LAUNCHER= --env CMAKE_CXX_COMPILER_LAUNCHER='
 s3_bucket = 'tvm-jenkins-artifacts-prod'
 jenkins_scripts_root = 'ci/jenkins/scripts'
+// Host helpers outside jenkins_scripts_root; every file under that root is
+// checked as found on disk.
+jenkins_host_files = [
+  'ci/jenkins/artifacts.py',
+  'ci/jenkins/docker/bash.sh',
+]
 
 // ------ Runtime state ------
 images = image_platforms.collectEntries { name, platform -> [(name): ''] }
@@ -44,6 +50,11 @@ properties([parameters(image_platforms.collect { name, platform ->
 
 def per_exec_ws(folder) {
   return "workspace/${env.JOB_NAME}/exec_${env.EXECUTOR_NUMBER}/" + folder
+}
+
+// readTrusted rejects helper changes from an untrusted SCM revision.
+def check_trusted(paths) {
+  paths.unique().each { path -> readTrusted(path) }
 }
 
 def update_upstream_revision(git_ref) {
@@ -69,29 +80,25 @@ def merge_with_target() {
   )
 }
 
-def checkout_trusted_files() {
-  // trust everything from branch builds
-  if (env.BRANCH_NAME == null || !env.BRANCH_NAME.startsWith('PR-')) {
-    return;
-  }
-
-  // Host helpers can access credentials; always use the pinned target version.
-  sh(
-    script: "git checkout ${upstream_revision} ${jenkins_scripts_root}/. ci/jenkins/artifacts.py",
-    label: 'Check out trusted files',
-  )
-}
-
 def init_git() {
   retry(5) {
     checkout scm
   }
 
-  // Add more info about job node
-  sh (
+  // Check every file in the helper directory, not a fixed list: Python
+  // searches the script directory before the standard library, so an added
+  // file could shadow imports. readTrusted fails on files an untrusted change
+  // adds or modifies; trusted authors may change helpers freely.
+  def helper_files = sh(
+    script: "rm -rf ${jenkins_scripts_root}/__pycache__ && find ${jenkins_scripts_root} -type f -o -type l",
+    label: 'List host helpers',
+    returnStdout: true,
+  ).trim().split('\n') as List
+  check_trusted(jenkins_host_files + helper_files)
+  sh([
     script: './ci/jenkins/scripts/show_node_info.sh',
     label: 'Show executor node info',
-  )
+  ])
 
   // Determine merge commit to use for all stages
   if (env.CHANGE_TARGET) {
@@ -105,15 +112,14 @@ def init_git() {
     update_upstream_revision("HEAD")
   }
 
-  sh(
+  sh([
     script: """
       set -eux
       . ${jenkins_scripts_root}/retry.sh
       retry 3 timeout 5m git submodule update --init --recursive -f --jobs 0
     """,
     label: 'Update git submodules',
-  )
-  checkout_trusted_files()
+  ])
 }
 
 // Apply only after Hub selection and job overrides; inputs stay public image names.
@@ -150,14 +156,14 @@ def ecr_pull(full_name) {
         ''',
         label: 'Log in to ECR'
       )
-      sh(
+      sh([
         script: """
           set -eux
           . ${jenkins_scripts_root}/retry.sh
           retry 5 docker pull ${full_name}
         """,
         label: 'Pull image from ECR'
-      )
+      ])
     } finally {
       sh(
         script: 'docker logout $AWS_ECR_REPO',
@@ -193,11 +199,11 @@ def should_skip_ci(pr_number) {
     // never skip CI on build sourced from a branch
     return false
   }
-  glob_skip_ci_code = sh (
+  glob_skip_ci_code = sh([
     returnStatus: true,
     script: "./${jenkins_scripts_root}/git_skip_ci_globs.py",
     label: 'Check if CI should be skipped due to changed files',
-  )
+  ])
   if (glob_skip_ci_code == 0) {
     return true
   }
@@ -207,11 +213,11 @@ def should_skip_ci(pr_number) {
     )]) {
     // Exit code of 1 means run full CI (or the script had an error, so run
     // full CI just in case). Exit code of 0 means skip CI.
-    git_skip_ci_code = sh (
+    git_skip_ci_code = sh([
       returnStatus: true,
       script: "./${jenkins_scripts_root}/git_skip_ci.py --pr '${pr_number}'",
       label: 'Check if CI should be skipped',
-    )
+    ])
   }
   return git_skip_ci_code == 0
 }
@@ -223,11 +229,11 @@ def prepare(node_type) {
         init_git()
 
         images.keySet().each { name ->
-          images[name] = sh(
+          images[name] = sh([
             script: "python3 ${jenkins_scripts_root}/determine_docker_images.py --lookup-only ${name}",
             returnStdout: true,
             label: "Read image tag for ${name}",
-          ).trim()
+          ]).trim()
         }
         if (env.DETERMINE_DOCKER_IMAGES == 'yes') {
           // Quay and digest-pinned images have explicit published names. The
@@ -237,10 +243,10 @@ def prepare(node_type) {
             !image.startsWith('quay.io/') && !image.contains('@')
           }.keySet().toList()
           if (images_to_check) {
-            sh(
+            sh([
               script: "./${jenkins_scripts_root}/determine_docker_images.py ${images_to_check.join(' ')}",
               label: 'Decide whether to use tlcpack or tlcpackstaging for Docker images',
-            )
+            ])
             images_to_check.each { name ->
               images[name] = sh(
                 script: "cat .docker-image-names/${name}",
@@ -262,6 +268,13 @@ def prepare(node_type) {
         images.keySet().each { name ->
           source_images[name] = params["${name}_param"] ?: images[name]
           images[name] = docker_hub_image(source_images[name], cache)
+        }
+        // Image names come from the untrusted docker-images.ini and are
+        // interpolated into host shell commands.
+        images.each { name, image ->
+          if (image && !(image ==~ /[A-Za-z0-9][A-Za-z0-9._\/:@-]*/)) {
+            error("Invalid Docker image name for ${name}: ${image}")
+          }
         }
         sh(
           script: 'echo "Docker images being used in this build:"\n' +
@@ -325,17 +338,21 @@ def with_node(options, body) {
 // Registry artifacts and explicit paths are mutually exclusive; repeat one-value flags.
 // Upload globs are sorted/deduplicated; download_artifacts(tag) copies the whole saved prefix.
 def upload_artifacts(tag, options) {
-  sh(
+  sh([
     script: "./${jenkins_scripts_root}/s3.py --action upload --bucket ${s3_bucket} --prefix ${s3_prefix}/${tag} ${options}",
     label: 'Upload artifacts to S3',
-  )
+  ])
 }
 
 def download_artifacts(tag) {
-  sh(
+  sh([
     script: "./${jenkins_scripts_root}/s3.py --action download --bucket ${s3_bucket} --prefix ${s3_prefix}/${tag}",
     label: 'Download artifacts from S3',
-  )
+  ])
+}
+
+def docker_run(arguments, label) {
+  sh(script: "ci/jenkins/docker/bash.sh ${docker_run_options} ${arguments}", label: label)
 }
 
 def docker_init(image) {
@@ -347,14 +364,14 @@ def docker_init(image) {
   if (ecr_registry(image)) {
     ecr_pull(image)
   } else {
-    sh(
+    sh([
       script: """
       set -eux
       . ${jenkins_scripts_root}/retry.sh
       retry 5 docker pull ${image}
       """,
       label: 'Pull docker image',
-    )
+    ])
   }
 }
 

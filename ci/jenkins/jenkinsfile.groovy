@@ -34,12 +34,10 @@ parallel(
         name: 'BUILD: ARM', folder: 'tvm/build-arm', variables: ['PLATFORM=arm']) {
         ci.docker_init(images.ci_arm)
         withEnv(ci.build_environment()) {
-          sh(
-            script: """${docker_run} --no-gpu ${images.ci_arm} bash -euo pipefail -c '
+          ci.docker_run("""--no-gpu ${images.ci_arm} bash -euo pipefail -c '
               source ./tests/scripts/task_install_build_dependencies.sh
               ./tests/scripts/task_build_arm.sh
-            '""",
-            label: 'Build ARM wheels and run C++/Rust tests',
+            '""", 'Build ARM wheels and run C++/Rust tests',
           )
         }
         ci.upload_artifacts('arm', '--path "dist/*.whl"')
@@ -52,12 +50,10 @@ parallel(
         name: 'BUILD: GPU', folder: 'tvm/build-gpu', variables: ['PLATFORM=gpu']) {
         ci.docker_init(images.ci_gpu)
         withEnv(ci.build_environment()) {
-          sh(
-            script: """${docker_run} --no-gpu ${images.ci_gpu} bash -euo pipefail -c '
+          ci.docker_run("""--no-gpu ${images.ci_gpu} bash -euo pipefail -c '
               source ./tests/scripts/task_install_build_dependencies.sh
               ./tests/scripts/task_build_gpu.sh
-            '""",
-            label: 'Build CUDA wheels and run C++ tests',
+            '""", 'Build CUDA wheels and run C++ tests',
           )
         }
         ci.upload_artifacts('gpu', '--path "dist/*.whl"')
@@ -73,14 +69,12 @@ parallel(
             ci.docker_init(images.ci_cpu)
             sh 'rm -rf dist'
             ci.download_artifacts('gpu')
-            sh(
-              script: """${docker_run} --no-gpu ${images.ci_cpu} bash -euo pipefail -c '
+            ci.docker_run("""--no-gpu ${images.ci_cpu} bash -euo pipefail -c '
                 source ./tests/scripts/test_task_install_dist_wheels.sh
                 ./tests/scripts/task_python_unittest.sh
                 ./tests/scripts/task_minimal_examples_cpu.sh
                 ./tests/scripts/task_native_examples_cpu.sh
-              '""",
-              label: 'Run CPU unit tests and examples on the CUDA wheel',
+              '""", 'Run CPU unit tests and examples on the CUDA wheel',
             )
           }
         }
@@ -93,15 +87,13 @@ parallel(
             ci.docker_init(images.ci_gpu)
             sh 'rm -rf dist'
             ci.download_artifacts('gpu')
-            sh(
-              script: """${docker_run} ${images.ci_gpu} bash -euo pipefail -c '
+            ci.docker_run("""${images.ci_gpu} bash -euo pipefail -c '
                 # CUDA host tests need the driver stub at link time.
                 export LIBRARY_PATH="/usr/local/cuda/lib64/stubs\${LIBRARY_PATH:+:\$LIBRARY_PATH}"
                 source ./tests/scripts/test_task_install_dist_wheels.sh --group cuda
                 ./tests/scripts/task_python_unittest_gpuonly.sh
                 ./tests/scripts/task_minimal_examples_cuda.sh
-              '""",
-              label: 'Run GPU unit tests and examples',
+              '""", 'Run GPU unit tests and examples',
             )
           }
         }
@@ -113,9 +105,9 @@ parallel(
             ci.docker_init(images.ci_gpu)
             sh 'rm -rf dist'
             ci.download_artifacts('gpu')
-            sh(
-              script: "${docker_run} --no-gpu ${images.ci_gpu} ./tests/scripts/task_python_docs.sh",
-              label: 'Build TIRx API documentation',
+            ci.docker_run(
+              "--no-gpu ${images.ci_gpu} ./tests/scripts/task_python_docs.sh",
+              'Build TIRx API documentation',
             )
             ci.upload_artifacts('docs', '--path docs.tgz')
           }
@@ -129,12 +121,10 @@ parallel(
         name: 'BUILD: EXTRA', folder: 'tvm/build-extra', variables: ['PLATFORM=extra']) {
         ci.docker_init(images.ci_extra)
         withEnv(ci.build_environment()) {
-          sh(
-            script: """${docker_run} --no-gpu ${images.ci_extra} bash -euo pipefail -c '
+          ci.docker_run("""--no-gpu ${images.ci_extra} bash -euo pipefail -c '
               source ./tests/scripts/task_install_build_dependencies.sh
               ./tests/scripts/task_build_gpu_other.sh
-            '""",
-            label: 'Build OpenCL, Vulkan and ROCm wheels without tests',
+            '""", 'Build OpenCL, Vulkan and ROCm wheels without tests',
           )
         }
         ci.upload_artifacts('extra', '--path "dist/*.whl"')
