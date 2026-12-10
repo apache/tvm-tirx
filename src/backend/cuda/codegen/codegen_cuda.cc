@@ -1314,6 +1314,32 @@ void CodeGenCUDA::Dispatch_(const CallObj* op, std::ostream& os) {
     os << result;
     return;
   }
+  if (op->op.same_as(prim::fma_op())) {
+    // prim.fma has no cuda.FLowerIntrinsic on purpose: LowerIntrin rewrites every floating
+    // a * b + c into prim.fma once the target registers one, which would force fused rounding
+    // on CUDA. An explicit fma call is printed here instead.
+    PrimType ty = op->ty.as_or_throw<PrimType>();
+    const char* func = nullptr;
+    if (ty.lanes() == 1) {
+      if (ty.MatchesCode(DLDataTypeCode::kDLFloat) && ty.bits() == 32) {
+        func = "fmaf";
+      } else if (ty.MatchesCode(DLDataTypeCode::kDLFloat) && ty.bits() == 64) {
+        func = "fma";
+      } else if (ty.MatchesCode(DLDataTypeCode::kDLFloat, DLDataTypeCode::kDLBfloat) &&
+                 ty.bits() == 16) {
+        func = "__hfma";
+      }
+    }
+    TVM_FFI_CHECK(func != nullptr, ValueError)
+        << "CUDA codegen supports fma on scalar float16, bfloat16, float32 and float64, got " << ty;
+    os << func << '(';
+    for (size_t i = 0; i < op->args.size(); ++i) {
+      if (i) os << ", ";
+      PrintExpr(op->args[i].as_or_throw<PrimExpr>(), os);
+    }
+    os << ')';
+    return;
+  }
   if (auto opt_call_opt = op->op.as<Op>()) {
     Op call_op = opt_call_opt.value();
     // This is only for backward compatibility with __shfl_{up/down}.
