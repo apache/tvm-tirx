@@ -59,6 +59,8 @@ from .op import gpu_thread_allreduce, ptr_byte_offset
 from .op import throw_last_error, cpu_parallel_barrier
 from .op import (
     gpu_load_matrix_sync,
+    gpu_construct_coopmat_qcom,
+    gpu_deconstruct_coopmat_qcom,
     gpu_store_matrix_sync,
     gpu_mma_sync,
     gpu_fill_fragment,

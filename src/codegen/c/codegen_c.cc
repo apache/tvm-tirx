@@ -98,7 +98,7 @@ void CodeGenC::PrintFunctionSignature(const ffi::String& function_name, const Fu
                                       std::ostream& os) {
   PrintFuncPrefix(os);
   PrintType(func->ret_type, os);
-  PrintExtraAttrs(func, os);
+  FuncAttrs(func, os);
   os << " " << function_name;
   PrintFunctionParameters(func, os);
 }
@@ -215,7 +215,7 @@ void CodeGenC::AddFunction(const GlobalVar& gvar, const Function& f) {
 
 void CodeGenC::PrintFuncPrefix(std::ostream& os) {}
 
-void CodeGenC::PrintExtraAttrs(const Function& f, std::ostream& os) {}
+void CodeGenC::FuncAttrs(const Function& f, std::ostream& os) {}
 
 std::string CodeGenC::Finish() {
   std::ostringstream code;

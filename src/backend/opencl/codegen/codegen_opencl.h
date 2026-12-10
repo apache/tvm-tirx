@@ -27,6 +27,7 @@
 #include <tvm/codegen/codegen.h>
 #include <tvm/runtime/memory_scope.h>
 
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 
@@ -42,7 +43,8 @@ class CodeGenOpenCL final : public CodeGenC {
 
   // override print thread tag.
   void InitFuncState(const Function& f) final;
-  void PrintFuncPrefix(std::ostream& os) final;                                   // NOLINT(*)
+  void PrintFuncPrefix(std::ostream& os) final;  // NOLINT(*)
+  void FuncAttrs(const Function& f, std::ostream& os) final;
   void PreFunctionBody(const Function& f) final;                                  // NOLINT(*)
   void BindThreadIndex(const PrimVar& var, const ffi::String& thread_tag) final;  // NOLINT(*)
   void PrintStorageQualifier(const VarObj* var, std::ostream& os) final;
@@ -82,6 +84,14 @@ class CodeGenOpenCL final : public CodeGenC {
   void Dispatch_(const prim::ModObj* op, std::ostream& os) final;
 
  private:
+  struct FragmentInfo {
+    int m, n, k;
+  };
+  const VarObj* GetFragment(const Expr& expr);
+  void CheckFragmentShape(const VarObj* fragment, const CallObj* call);
+  void PrintFragment(const Expr& expr, const Expr& index, std::ostream& os);
+  std::unordered_map<const VarObj*, FragmentInfo> fragments_;
+  bool supports_qcom_cooperative_matrix_{false};
   std::unordered_map<const VarObj*, std::string> texture_access_qualifiers_;
   // whether enable fp16 and fp64 extension
   bool enable_fp16_{false};

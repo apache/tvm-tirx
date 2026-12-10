@@ -329,13 +329,13 @@ void CodeGenCUDA::AddFunction(const GlobalVar& gvar, const Function& func) {
   std::ostringstream signature;
   PrintFunctionPrefix(func, signature);
   PrintType(func->ret_type, signature);
-  PrintExtraAttrs(func, signature);
+  FuncAttrs(func, signature);
   signature << " " << GetFunctionName(gvar) << parameters.str();
   fwd_decl_stream << signature.str() << ";\n";
   stream << signature.str() << body;
 }
 
-void CodeGenCUDA::PrintExtraAttrs(const Function& f, std::ostream& os) {
+void CodeGenCUDA::FuncAttrs(const Function& f, std::ostream& os) {
   TVM_FFI_ICHECK(!max_blocks_per_cluster_ || min_blocks_per_sm_)
       << "CUDA maximum blocks per cluster requires minimum blocks per SM";
   TVM_FFI_ICHECK(!max_registers_per_thread_ || (!min_blocks_per_sm_ && !max_blocks_per_cluster_))

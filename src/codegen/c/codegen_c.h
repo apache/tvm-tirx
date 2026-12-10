@@ -136,7 +136,7 @@ class CodeGenC : public tvm::ExprFunctor<void(const Expr&, std::ostream&)>,
   /*! \brief Print the function signature before the argument list
    *
    * The default implementation delegates out to PrintFuncPrefix and
-   * PrintExtraAttrs.
+   * FuncAttrs.
    *
    * \param function_name The name of the function
    *
@@ -159,7 +159,7 @@ class CodeGenC : public tvm::ExprFunctor<void(const Expr&, std::ostream&)>,
    *
    *  Example: __launch_bounds__(256) for CUDA functions
    */
-  virtual void PrintExtraAttrs(const Function& f, std::ostream& os);  // NOLINT(*)
+  virtual void FuncAttrs(const Function& f, std::ostream& os);  // NOLINT(*)
   /*!
    * \brief Insert statement before function body.
    * \param f The function to be compiled.

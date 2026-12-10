@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 import json
+from unittest.mock import Mock
 
 import pytest
 import tvm_ffi
@@ -362,6 +363,24 @@ def test_target_features():
     target_with_features = Target("test")
     assert target_with_features.features.is_test
     assert not target_with_features.features.is_missing
+
+
+@pytest.mark.parametrize("supported", [False, True])
+def test_target_from_device_preserves_cooperative_capabilities(supported):
+    names = ["supports_float16", "supports_qcom_cooperative_matrix"]
+    capabilities = dict.fromkeys(names, supported)
+    device = Mock(spec=tvm_tirx.runtime.Device)
+    device.dlpack_device_type.return_value = 4
+    device.exist = True
+    device.max_threads_per_block = 1024
+    device.max_shared_memory_per_block = 32768
+    device.warp_size = 1
+    device.get_attr.side_effect = lambda name: capabilities.get(name, False)
+    target = Target.from_device(device)
+    for name, value in capabilities.items():
+        assert target.attrs[name] == value
+    assert target.attrs["thread_warp_size"] == device.warp_size
+    assert list(target.keys) == ["opencl", "gpu"]
 
 
 @pytest.mark.gpu
