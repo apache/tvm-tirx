@@ -1252,6 +1252,23 @@ def test_overlapped_fuse():
     assert_iter_sum_failure([5 * x + 2 * y], var_dom([(x, 4), (y, 3)]), check_level="surjective")
 
 
+@pytest.mark.parametrize("dtype", ["int32", "int64"])
+@pytest.mark.parametrize("static_batch", [False, True])
+def test_split_fused_affine_extent(dtype, static_batch):
+    """The fused extent and its normalized trailing stride share an affine factor."""
+    i = tvm_tirx.tirx.Var("i", dtype)
+    n = tvm_tirx.tirx.Var("n", dtype)
+    batch = 2 if static_batch else tvm_tirx.tirx.Var("batch", dtype)
+    analyzer = tvm_tirx.sym.Analyzer()
+    extent = analyzer.simplify(batch * (n + 5) * 10)
+    stride = analyzer.canonical_simplify((n + 5) * 10)
+    indices = [i // stride, i % stride // 10, i % 10]
+    result = tvm_tirx.sym.detect_iter_map(indices, var_dom([(i, extent)]))
+    assert len(result.indices) == 3, result.errors
+    for index, expected in zip(result.indices, [batch, n + 5, 10]):
+        assert analyzer.can_prove_equal(index.args[0].extent, expected)
+
+
 def test_iter_map_simplify_symbolic_case():
     """Test itermap simplify"""
     x = tvm_tirx.tirx.Var("x", "int64")
