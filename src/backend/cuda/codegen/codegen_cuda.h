@@ -57,7 +57,7 @@ class CodeGenCUDA final : public CodeGenC {
   void InitFuncState(const Function& func) final;
   void PrintFunctionSignature(const ffi::String& function_name, const Function& func,
                               std::ostream& os) final;
-  void FuncAttrs(const Function& f, std::ostream& os) final;  // NOLINT(*)
+  void PrintExtraAttrs(const Function& f, std::ostream& os) final;  // NOLINT(*)
   void Dispatch_(const ForObj* op) final;
   void Dispatch_(const WhileObj* op) final;
   void PrintStorageSync(const CallObj* op) final;

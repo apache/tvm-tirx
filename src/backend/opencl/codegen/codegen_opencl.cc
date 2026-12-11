@@ -83,7 +83,6 @@ class InferTextureAccess : public StmtExprVisitor {
   static constexpr const uint8_t kWriteAccess = 2;
 
   InferTextureAccess() {}
-  bool uses_cooperative_matrix{false};
   std::unordered_map<const VarObj*, std::string> Infer(const Stmt& n) {
     StmtExprVisitor::Visit(n);
     std::unordered_map<const VarObj*, std::string> storage_scope_qualifiers;
@@ -99,9 +98,6 @@ class InferTextureAccess : public StmtExprVisitor {
     return storage_scope_qualifiers;
   }
   ffi::Optional<VisitInterrupt> Visit_(const BindObj* op) final {
-    if (const auto* tensor = op->var->ty.as<TensorTypeObj>()) {
-      uses_cooperative_matrix |= tensor->scope.name().find("wmma.") == 0;
-    }
     if (const auto* call = op->value.as<CallObj>();
         call && call->op.same_as(tirx::decl_tensor_op())) {
       if (const VarObj* source = TryUnwrapTextureVar(call->args[0])) {
@@ -129,20 +125,57 @@ class InferTextureAccess : public StmtExprVisitor {
   std::unordered_map<const VarObj*, const VarObj*> buffer_data_map_;
 };
 
-CodeGenOpenCL::CodeGenOpenCL() {
+CodeGenOpenCL::CodeGenOpenCL(Target target)
+    : supports_qcom_cooperative_matrix_(
+          target->GetAttr<bool>("supports_qcom_cooperative_matrix").value_or(false)) {
   // Set OpenCL specific restrict keyword
   restrict_keyword_ = "restrict";
+}
+
+void CodeGenOpenCL::DeclareFunction(const GlobalVar& gvar, const Function& func) {
+  if (!RegisterFunctionName(gvar, func)) return;
+  if (func->GetAttr(tvm::attr::kDeclaration).value_or(false)) {
+    InitFuncState(func);
+    PrintFunctionSignature(GetFunctionName(gvar), func, fwd_decl_stream);
+    fwd_decl_stream << ";\n";
+  }
+}
+
+void CodeGenOpenCL::AddFunction(const GlobalVar& gvar, const Function& func) {
+  DeclareFunction(gvar, func);
+  if (func->GetAttr(tvm::attr::kDeclaration).value_or(false)) return;
+  InitFuncState(func);
+  std::ostringstream parameters;
+  PrintFunctionParameters(func, parameters);
+
+  std::ostringstream previous_functions;
+  stream.swap(previous_functions);
+  stream << " {\n";
+  PreFunctionBody(func);
+  int func_scope = BeginScope();
+  PrintStmt(func->body);
+  EndScope(func_scope);
+  PrintIndent();
+  stream << "}\n\n";
+  std::string body = stream.str();
+  stream.swap(previous_functions);
+
+  std::ostringstream signature;
+  PrintFuncPrefix(signature);
+  PrintType(func->ret_type, signature);
+  PrintExtraAttrs(func, signature);
+  signature << " " << GetFunctionName(gvar) << parameters.str();
+  fwd_decl_stream << signature.str() << ";\n";
+  stream << signature.str() << body;
 }
 
 void CodeGenOpenCL::InitFuncState(const Function& f) {
   CodeGenC::InitFuncState(f);
   texture_access_qualifiers_.clear();
   fragments_.clear();
-  supports_qcom_cooperative_matrix_ = false;
+  enable_qcom_cooperative_matrix_ = false;
   if (!f->GetAttr(tvm::attr::kDeclaration).value_or(false)) {
-    InferTextureAccess usage;
-    this->SetTextureScope(usage.Infer(f->body));
-    supports_qcom_cooperative_matrix_ = usage.uses_cooperative_matrix;
+    this->SetTextureScope(ffi::make_object<InferTextureAccess>()->Infer(f->body));
   }
   for (Var arg : f->params) {
     auto ptr_type = arg->ty.as<PtrTypeObj>();
@@ -159,9 +192,9 @@ void CodeGenOpenCL::InitFuncState(const Function& f) {
 
 void CodeGenOpenCL::PrintFuncPrefix(std::ostream& os) { os << "__kernel "; }
 
-void CodeGenOpenCL::FuncAttrs(const Function& f, std::ostream& os) {
+void CodeGenOpenCL::PrintExtraAttrs(const Function& f, std::ostream& os) {
   if (f->GetAttr(tvm::attr::kDeclaration).value_or(false)) return;
-  if (supports_qcom_cooperative_matrix_) {
+  if (enable_qcom_cooperative_matrix_) {
     os << " __attribute__((qcom_reqd_sub_group_size(\"full\")))";
   }
 }
@@ -201,7 +234,7 @@ std::string CodeGenOpenCL::Finish() {
                    "#endif\n\n";
   }
 
-  if (supports_qcom_cooperative_matrix_) {
+  if (enable_qcom_cooperative_matrix_) {
     decl_stream
         << "#pragma OPENCL EXTENSION cl_qcom_reqd_sub_group_size : enable\n"
            "#ifdef cl_qcom_kernel_cooperative_matrix\n"
@@ -520,6 +553,8 @@ void CodeGenOpenCL::DispatchAllocTensor(const BindObj* op, const CallObj* buffer
   const auto& scope = buffer->ty.as_or_throw<TensorType>()->scope;
   const std::string scope_name = scope.name();
   if (scope_name.rfind("wmma.", 0) == 0) {
+    TVM_FFI_CHECK(supports_qcom_cooperative_matrix_, ValueError)
+        << "Target does not support QCOM cooperative matrices";
     TVM_FFI_CHECK(scope_name == "wmma.matrix_a" || scope_name == "wmma.matrix_b" ||
                       scope_name == "wmma.accumulator",
                   ValueError)
@@ -548,7 +583,7 @@ void CodeGenOpenCL::DispatchAllocTensor(const BindObj* op, const CallObj* buffer
     TVM_FFI_CHECK(constant_size == static_cast<size_t>(rows) * cols, ValueError)
         << "OpenCL cooperative matrix allocation must contain exactly one fragment";
     fragments_[buffer.get()] = info;
-    supports_qcom_cooperative_matrix_ = true;
+    enable_qcom_cooperative_matrix_ = true;
     alloc_storage_scope_[buffer.get()] = scope;
     PrintIndent();
     PrintType(element_type, stream);
@@ -700,10 +735,7 @@ void CodeGenOpenCL::Dispatch_(const CallObj* op, std::ostream& os) {
                   ValueError)
         << "QCOM conversion requires an allocated flat local tensor";
     auto scalar_type = array_type->dtype.WithLanes(1);
-    TVM_FFI_CHECK(scalar_type == fragment_type->dtype &&
-                      scalar_type.MatchesCode(DLDataTypeCode::kDLFloat, DLDataTypeCode::kDLInt,
-                                              DLDataTypeCode::kDLUInt),
-                  ValueError)
+    TVM_FFI_CHECK(scalar_type == fragment_type->dtype, ValueError)
         << "QCOM conversion requires matching floating-point or integer array and fragment types";
     TVM_FFI_CHECK(array_type->dtype.lanes() != 3, ValueError)
         << "QCOM conversion does not support padded three-lane vectors";
@@ -1029,9 +1061,8 @@ ffi::Module BuildOpenCL(IRModule mod, Target target) {
   const auto fpostproc = tvm::ffi::Function::GetGlobal("tvm_callback_opencl_postproc");
   for (auto [gvar, function] : functions) {
     code << "// Function: " << gvar->name_hint << std::endl;
-    CodeGenOpenCL cg;
+    CodeGenOpenCL cg(target);
     cg.Init(output_ssa);
-    cg.DeclareFunction(gvar, function);
     cg.AddFunction(gvar, function);
     std::string fsource = cg.Finish();
     if (fpostproc) {
