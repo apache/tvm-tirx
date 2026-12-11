@@ -281,5 +281,70 @@ def test_narrow_i64_valued_tensorload_index_to_i32():
     tvm_tirx.ir.assert_structural_equal(after, expect.with_attr("global_symbol", "main"))
 
 
+def test_narrow_uint64_overflow_preserved():
+    @T.function
+    def before(B: T.Tensor((1 << 20,), "uint64")):
+        for i in range(T.uint64(1 << 20)):
+            B[i] = i * i
+
+    @I.ir_module
+    class Before:
+        main = before.with_attr("global_symbol", "main")
+
+    after = tvm_tirx.tirx.transform.NarrowDataType(32)(Before)["main"]
+    tvm_tirx.ir.assert_structural_equal(after, before.with_attr("global_symbol", "main"))
+
+
+def test_narrow_uint64_large_extent_preserved():
+    @T.function
+    def before(
+        A: T.Tensor((T.uint64(1 << 33),), "float32"),
+        B: T.Tensor((T.uint64(1 << 33),), "float32"),
+    ):
+        for i in range(T.uint64(1 << 33)):
+            B[i] = A[i]
+
+    @I.ir_module
+    class Before:
+        main = before.with_attr("global_symbol", "main")
+
+    after = tvm_tirx.tirx.transform.NarrowDataType(32)(Before)["main"]
+    tvm_tirx.ir.assert_structural_equal(after, before.with_attr("global_symbol", "main"))
+
+
+def test_narrow_uint64_underflow_preserved():
+    @T.function
+    def before(B: T.Tensor((16, 16), "uint64")):
+        for i in range(T.uint64(16)):
+            for j in range(T.uint64(16)):
+                B[i, j] = i - j
+
+    @I.ir_module
+    class Before:
+        main = before.with_attr("global_symbol", "main")
+
+    after = tvm_tirx.tirx.transform.NarrowDataType(32)(Before)["main"]
+    tvm_tirx.ir.assert_structural_equal(after, before.with_attr("global_symbol", "main"))
+
+
+def test_narrow_uint64_bounded_still_narrows():
+    @T.function
+    def before(A: T.Tensor((16,), "float32"), B: T.Tensor((16,), "float32")):
+        for i in range(T.uint64(16)):
+            B[i] = A[i]
+
+    @T.function
+    def expect(A: T.Tensor((16,), "float32"), B: T.Tensor((16,), "float32")):
+        for i in range(T.uint32(16)):
+            B[i] = A[i]
+
+    @I.ir_module
+    class Before:
+        main = before.with_attr("global_symbol", "main")
+
+    after = tvm_tirx.tirx.transform.NarrowDataType(32)(Before)["main"]
+    tvm_tirx.ir.assert_structural_equal(after, expect.with_attr("global_symbol", "main"))
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()
