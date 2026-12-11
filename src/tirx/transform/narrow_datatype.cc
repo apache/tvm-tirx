@@ -94,7 +94,7 @@ class DataTypeVisitor final : public StmtExprVisitorWithConstraintContext {
     }
     PrimExpr e = prim_expr.value();
     PrimType e_ty = e.ty();
-    if (e_ty.MatchesCode(DLDataTypeCode::kDLInt)) {
+    if (e_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt)) {
       int bits = max_bits_;
       analyzer_->SyncConstraintContext(constraints);
       // Bound output maps belong to this environment, not later sibling scopes.
@@ -106,7 +106,10 @@ class DataTypeVisitor final : public StmtExprVisitorWithConstraintContext {
       int64_t ubound =
           static_cast<int64_t>(max_value(PrimType::Int(target_bits_)).as_or_throw<IntImm>()->value);
       int64_t lbound =
-          static_cast<int64_t>(min_value(PrimType::Int(target_bits_)).as_or_throw<IntImm>()->value);
+          e_ty.MatchesCode(DLDataTypeCode::kDLUInt)
+              ? 0
+              : static_cast<int64_t>(
+                    min_value(PrimType::Int(target_bits_)).as_or_throw<IntImm>()->value);
       if (e_ty.bits() <= target_bits_ ||
           (bound->max_value <= ubound && bound->min_value >= lbound)) {
         bits = target_bits_;
