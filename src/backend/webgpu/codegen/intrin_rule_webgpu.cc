@@ -24,6 +24,7 @@
 #include <tvm/codegen/intrin_rule.h>
 #include <tvm/ir/expr.h>
 #include <tvm/ir/op.h>
+#include <tvm/ir/prim/op.h>
 #include <tvm/sym/analyzer.h>
 #include <tvm/tirx/op/attr.h>
 #include <tvm/tirx/op/gpu.h>
@@ -65,6 +66,12 @@ static PrimExpr DispatchWebGPUShuffle(const PrimExpr& e, const Target& target) {
   TVM_FFI_ICHECK(call != nullptr);
   TVM_FFI_ICHECK_EQ(call->args.size(), 5);  // mask, value, warp_id, width, warp_size
   PrimExpr lane = call->args[2].as_or_throw<PrimExpr>();
+  if (call->op.same_as(tirx::gpu_warp_shuffle_op())) {
+    // CUDA wraps an absolute source lane within the warp. WGSL requires an
+    // in-range subgroup lane and leaves out-of-range broadcasts undefined.
+    PrimExpr warp_size = call->args[4].as_or_throw<PrimExpr>();
+    lane = prim::FloorMod(lane, prim::cast(warp_size, lane.ty().as_or_throw<PrimType>()));
+  }
   PrimExpr lane_or_delta = prim::Cast(PrimType::UInt(32, lane.ty().lanes()), lane);
   ffi::Array<PrimExpr> webgpu_args{call->args[1].as_or_throw<PrimExpr>(), lane_or_delta};
   return Call(e.ty(), T()(e.ty(), call->op.as_or_throw<Op>()), webgpu_args).as_or_throw<PrimExpr>();
