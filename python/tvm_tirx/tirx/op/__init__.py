@@ -1400,6 +1400,63 @@ def ignore_loop_partition(predicate, *, ty=None, loc: Location = UNKNOWN_LOC) ->
     return call_intrin("tirx.ignore_loop_partition", predicate, loc=loc, ty=ty)
 
 
+def gpu_construct_coopmat_qcom(fragment, m, n, k, src_array, *, ty=None, loc=UNKNOWN_LOC):
+    """Construct a wmma fragment from per-invocation INT8/INT32/FP16/FP32 local arrays.
+
+    Parameters
+    ----------
+    fragment : Var or Expr
+        Destination tensor in ``wmma.matrix_a``, ``wmma.matrix_b``, or
+        ``wmma.accumulator`` scope, or its data pointer. Uses fragment index zero.
+    m, n, k : int
+        Compile-time constant matrix dimensions matching the fragment.
+    src_array : Var or Expr
+        One-dimensional local tensor (or data pointer) with matching components:
+        FP16/FP32, INT8/UINT8 for A/B, or INT32/UINT32 for integer accumulators.
+
+    Returns
+    -------
+    call : Expr
+        A void-typed call that writes the fragment.
+
+    Notes
+    -----
+    OpenCL requires QCOM cooperative matrices and QCOM cooperative matrix conversion.
+    OpenCL also requires ``thread_warp_size=64`` and rejects three-lane vector arrays.
+    The conversion does not specify a load/store memory layout.
+    """
+    return call_intrin(
+        "tirx.gpu_construct_coopmat_qcom", fragment, m, n, k, src_array, ty=ty, loc=loc
+    )
+
+
+def gpu_deconstruct_coopmat_qcom(fragment, m, n, k, dst_array, *, ty=None, loc=UNKNOWN_LOC):
+    """Extract a wmma fragment into per-invocation INT8/INT32/FP16/FP32 local arrays.
+
+    Uses the same row/column, type, extent, and target requirements as
+    :func:`tvm_tirx.tirx.gpu_construct_coopmat_qcom`.
+
+    Parameters
+    ----------
+    fragment : Var or Expr
+        Source tensor in ``wmma.matrix_a``, ``wmma.matrix_b``, or
+        ``wmma.accumulator`` scope, or its data pointer. Uses fragment index zero.
+    m, n, k : int
+        Compile-time constant matrix dimensions matching the fragment.
+    dst_array : Var or Expr
+        One-dimensional local tensor (or data pointer) with matching components:
+        FP16/FP32, INT8/UINT8 for A/B, or INT32/UINT32 for integer accumulators.
+
+    Returns
+    -------
+    call : Expr
+        A void-typed call that writes the destination array.
+    """
+    return call_intrin(
+        "tirx.gpu_deconstruct_coopmat_qcom", fragment, m, n, k, dst_array, ty=ty, loc=loc
+    )
+
+
 def gpu_load_matrix_sync(
     fragment,
     m,

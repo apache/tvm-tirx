@@ -228,7 +228,28 @@ TVM_FFI_STATIC_INIT_BLOCK() {
           sig::arg<IntExpr>("n", "The N dimension."), sig::arg<IntExpr>("k", "The K dimension."),
           sig::arg<IntExpr>("index", "The index."), sig::arg("buffer_ptr", "The buffer pointer."),
           sig::arg<IntExpr>("stride", "The stride."), sig::arg("layout", "The layout."))
-      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kReadState)
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque)
+      .expose();
+}
+
+TVM_FFI_STATIC_INIT_BLOCK() {
+  OpDef("tirx.gpu_construct_coopmat_qcom")
+      .set_attr(tvm::op_attr::kFixedReturnType, PrimType::Void())
+      .signature(sig::arg("fragment", "The destination matrix fragment (index zero)."),
+                 sig::arg<IntExpr>("m", "The M dimension."),
+                 sig::arg<IntExpr>("n", "The N dimension."),
+                 sig::arg<IntExpr>("k", "The K dimension."),
+                 sig::arg("src_array", "The per-invocation local source array."))
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque)
+      .expose();
+  OpDef("tirx.gpu_deconstruct_coopmat_qcom")
+      .set_attr(tvm::op_attr::kFixedReturnType, PrimType::Void())
+      .signature(sig::arg("fragment", "The source matrix fragment (index zero)."),
+                 sig::arg<IntExpr>("m", "The M dimension."),
+                 sig::arg<IntExpr>("n", "The N dimension."),
+                 sig::arg<IntExpr>("k", "The K dimension."),
+                 sig::arg("dst_array", "The per-invocation local destination array."))
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque)
       .expose();
 }
 

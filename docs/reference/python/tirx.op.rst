@@ -143,6 +143,10 @@ Functions
      - :obj:`tvm_tirx.tirx.ignore_loop_partition`
    * - ``gpu_load_matrix_sync``
      - :obj:`tvm_tirx.tirx.gpu_load_matrix_sync`
+   * - ``gpu_construct_coopmat_qcom``
+     - :obj:`tvm_tirx.tirx.gpu_construct_coopmat_qcom`
+   * - ``gpu_deconstruct_coopmat_qcom``
+     - :obj:`tvm_tirx.tirx.gpu_deconstruct_coopmat_qcom`
    * - ``gpu_mma_sync``
      - :obj:`tvm_tirx.tirx.gpu_mma_sync`
    * - ``gpu_fill_fragment``

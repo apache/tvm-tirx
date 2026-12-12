@@ -180,6 +180,8 @@ Use :func:`tvm_tirx.compile` as the public entry point for building programs.
    throw_last_error
    cpu_parallel_barrier
    gpu_load_matrix_sync
+   gpu_construct_coopmat_qcom
+   gpu_deconstruct_coopmat_qcom
    gpu_store_matrix_sync
    gpu_mma_sync
    gpu_fill_fragment

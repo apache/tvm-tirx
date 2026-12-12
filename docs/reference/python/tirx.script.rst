@@ -455,6 +455,8 @@ Functions
    gpu_thread_invariant
    gpu_thread_allreduce
    gpu_load_matrix_sync
+   gpu_construct_coopmat_qcom
+   gpu_deconstruct_coopmat_qcom
    gpu_mma_sync
    gpu_fill_fragment
    gpu_store_matrix_sync

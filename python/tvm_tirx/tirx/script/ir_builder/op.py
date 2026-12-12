@@ -547,6 +547,8 @@ gpu_thread_allreduce = _auto_emit_void_call(_tir_op.gpu_thread_allreduce)
 
 
 gpu_load_matrix_sync = _auto_emit_void_call(_tir_op.gpu_load_matrix_sync)
+gpu_construct_coopmat_qcom = _auto_emit_void_call(_tir_op.gpu_construct_coopmat_qcom)
+gpu_deconstruct_coopmat_qcom = _auto_emit_void_call(_tir_op.gpu_deconstruct_coopmat_qcom)
 
 
 gpu_mma_sync = _auto_emit_void_call(_tir_op.gpu_mma_sync)
@@ -828,6 +830,8 @@ __all__ = [
     "fmod",
     "free_workspace",
     "gpu_active_thread_selector",
+    "gpu_construct_coopmat_qcom",
+    "gpu_deconstruct_coopmat_qcom",
     "gpu_dp4a",
     "gpu_fill_fragment",
     "gpu_load_matrix_sync",
