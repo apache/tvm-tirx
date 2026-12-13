@@ -816,17 +816,20 @@ PrimExpr prim::IntegerAbs(PrimExpr x, Location loc) {
 #define DEF_MAKE_BINARY_OP(Node, Func) \
   def("prim." #Node, [](PrimExpr a, PrimExpr b, Location loc) { return (Func(a, b, loc)); })
 
-#define DEF_MAKE_BIT_OP(Node, Func)                                                                \
-  def_packed("prim." #Node, [](ffi::PackedArgs args, ffi::Any* ret) {                              \
-    bool lhs_is_int = args[0].type_index() == ffi::TypeIndex::kTVMFFIInt;                          \
-    bool rhs_is_int = args[1].type_index() == ffi::TypeIndex::kTVMFFIInt;                          \
-    if (lhs_is_int) {                                                                              \
-      *ret = (Func(args[0].cast<int>(), args[1].cast<PrimExpr>(), args[2].cast<Location>()));      \
-    } else if (rhs_is_int) {                                                                       \
-      *ret = (Func(args[0].cast<PrimExpr>(), args[1].cast<int>(), args[2].cast<Location>()));      \
-    } else {                                                                                       \
-      *ret = (Func(args[0].cast<PrimExpr>(), args[1].cast<PrimExpr>(), args[2].cast<Location>())); \
-    }                                                                                              \
+#define DEF_MAKE_BIT_OP(Node, Func)                                         \
+  def_packed("prim." #Node, [](ffi::PackedArgs args, ffi::Any* ret) {       \
+    auto lhs_int = args[0].as<ffi::BigInt>();                               \
+    auto rhs_int = args[1].as<ffi::BigInt>();                               \
+    Location loc = args[2].cast<Location>();                                \
+    if (lhs_int.has_value() && !rhs_int.has_value()) {                      \
+      PrimExpr rhs = args[1].cast<PrimExpr>();                              \
+      *ret = Func(prim::MakeConst(rhs.ty(), *lhs_int, loc), rhs, loc);      \
+    } else if (rhs_int.has_value() && !lhs_int.has_value()) {               \
+      PrimExpr lhs = args[0].cast<PrimExpr>();                              \
+      *ret = Func(lhs, prim::MakeConst(lhs.ty(), *rhs_int, loc), loc);      \
+    } else {                                                                \
+      *ret = Func(args[0].cast<PrimExpr>(), args[1].cast<PrimExpr>(), loc); \
+    }                                                                       \
   })
 
 TVM_FFI_STATIC_INIT_BLOCK() {
