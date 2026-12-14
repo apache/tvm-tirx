@@ -26,7 +26,6 @@ from tvm_tirx.script.ir_builder.base import auto_emit_void_call as _auto_emit_vo
 from . import layout as layout
 from .axis import Axis as Axis
 from .backend_config import BackendConfig as BackendConfig
-from .cubin import _check_kernel_symbol
 from .launch import AccessPolicyWindow as AccessPolicyWindow
 from .launch import KernelAttributes as KernelAttributes
 from .launch import LaunchCompletionEvent as LaunchCompletionEvent
@@ -45,11 +44,12 @@ def launch(kernel: str, args, config: LaunchConfig):
     """Launch a named CUDA kernel from host TVMScript on the configured grid.
 
     Pass device pointers and scalars in kernel ABI order. Use
-    :func:`tvm_tirx.backend.cuda.bind_cubin` to supply a precompiled image.
+    :func:`tvm_tirx.backend.cuda.build_cuda_host_object` to embed a precompiled cubin.
     """
     from tvm_tirx.tirx.op import call_ffi_kernel
 
-    _check_kernel_symbol(kernel)
+    if not isinstance(kernel, str) or not kernel.isascii() or not kernel.isidentifier():
+        raise ValueError(f"Expected a CUDA kernel symbol spelled as a C identifier, got {kernel!r}")
     return call_ffi_kernel(kernel, *args, launch=config)
 
 

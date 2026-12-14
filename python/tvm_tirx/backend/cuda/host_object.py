@@ -30,12 +30,12 @@ def build_cuda_host_object(mod, *, cubin: bytes, target) -> bytes:
     """Compile host TIRx for the native 64-bit Linux CPU and embed one raw cubin.
 
     Use a CUDA target with a C or LLVM host. The relocatable ELF exports TVM-FFI
-    entry points. Link it with TVM-FFI, the CUDA driver, cudart, and the C++
-    runtime, or load it with TVM-FFI ORC after making the CUDA libraries visible.
+    entry points. Link it with TVM-FFI, the CUDA driver and cudart,
+    or load it with TVM-FFI ORC after making the CUDA libraries visible.
     Each launch can specify grid, block, stream and dynamic shared memory.
     Kernel operand types at each site must match the cubin entry's ABI.
     """
-    import tvm_ffi.cpp
+    import tvm_ffi.libinfo
 
     from tvm_tirx import IRModule, codegen, libinfo
     from tvm_tirx.backend.config import prepare_target
@@ -73,35 +73,32 @@ def build_cuda_host_object(mod, *, cubin: bytes, target) -> bytes:
     lowered = tirx.transform.BF16StorageLegalize()(lowered)
     host_module = codegen.build_module(finalize_host()(lowered), host)
     cuda = Path(find_cuda_path())
-    support = tvm_ffi.cpp.build(
-        name="tirx_cuda_host_support",
-        backend="cpu",
-        output="support.o",
-        sources=[str(Path(__file__).with_name("host_object_support.cc"))],
-        extra_include_paths=[str(cuda / "include")],
-    )
+    cc = shlex.split(os.environ.get("CC") or "cc")
+    includes = [*tvm_ffi.libinfo.include_paths(), cuda / "include"]
+    flags = [
+        "-std=gnu11",
+        "-O2",
+        "-fPIC",
+        "-Werror=implicit-function-declaration",
+        "-Werror=incompatible-pointer-types",
+        *[f"-I{path}" for path in includes],
+    ]
     with tempfile.TemporaryDirectory() as scratch:
         work = Path(scratch)
         if host.kind.name == "c":
-            host_module.write_to_file(str(work / "host.c"))
-            includes = [
-                *tvm_ffi.libinfo.include_paths(),
-                libinfo.find_include_path(),
-                cuda / "include",
-                Path(__file__).parent,
-            ]
-            cc = shlex.split(os.environ.get("CC") or "cc")
+            # Generic C codegen spells the IEEE binary16 type "half".
+            (work / "host.c").write_text(
+                "#ifdef __FLT16_MANT_DIG__\ntypedef _Float16 half;\n#endif\n"
+                + host_module.inspect_source(),
+                encoding="utf-8",
+            )
             # C host stack storage is reused through typed tensor views.
             subprocess.run(
                 [
                     *cc,
-                    "-std=gnu11",
-                    "-O2",
-                    "-fPIC",
+                    *flags,
                     "-fno-strict-aliasing",
-                    "-Werror=implicit-function-declaration",
-                    "-Werror=incompatible-pointer-types",
-                    *[f"-I{path}" for path in includes],
+                    f"-I{libinfo.find_include_path()}",
                     "-c",
                     "host.c",
                     "-o",
@@ -113,32 +110,23 @@ def build_cuda_host_object(mod, *, cubin: bytes, target) -> bytes:
         else:
             host_module.write_to_file(str(work / "host.o"))
         (work / "device.cubin").write_bytes(cubin)
-        # An aligned read-only ELF symbol; never feed the image through a C++ frontend.
-        assembly = (
-            ".section .rodata\n.balign 64\n.hidden tirx_cuda_image\n"
-            '.globl tirx_cuda_image\ntirx_cuda_image:\n.incbin "device.cubin"\n'
-            '.section .note.GNU-stack,"",%progbits\n'
-        )
-        cxx = shlex.split(os.environ.get("CXX") or "c++")
+        # The image owns the lazy library handle. Only the assembler sees the cubin.
         subprocess.run(
-            [*cxx, "-x", "assembler", "-c", "-", "-o", "image.o"],
+            [*cc, *flags, "-c", str(Path(__file__).with_name("host_image.c")), "-o", "image.o"],
             cwd=work,
-            input=assembly,
-            text=True,
             check=True,
         )
         # ORC cannot resolve hidden compiler-rt/libgcc helpers from the process.
-        compiler_rt = subprocess.check_output([*cxx, "-print-libgcc-file-name"], text=True).strip()
+        compiler_rt = subprocess.check_output([*cc, "-print-libgcc-file-name"], text=True).strip()
         subprocess.run(
             [
-                *cxx,
+                *cc,
                 "-nostdlib",
                 "-r",
                 # GNU ld can assign a VMA to libgcc's non-allocated build notes.
                 # Keep it zero so ORC does not map the notes over unwind records.
                 "-Wl,--section-start=.gnu.build.attributes=0",
                 "host.o",
-                support,
                 "image.o",
                 compiler_rt,
                 "-o",
