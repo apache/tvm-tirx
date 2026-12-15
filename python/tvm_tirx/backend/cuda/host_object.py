@@ -67,25 +67,16 @@ def build_cuda_host_object(mod, *, cubin: bytes, target) -> bytes:
     host_ir, devices = _split_host_device_modules(pipeline(mod))
     if devices or host_ir.get_attr("external_mods"):
         raise ValueError("Expected only host functions with launches into the supplied cubin")
-    lowered = LowerCUDAHostLaunch()(host_ir)
+    lowered = LowerCUDAHostLaunch(cubin)(host_ir)
     # Kernel argument slots expose their storage type only after launch lowering.
     lowered = tirx.transform.BF16ComputeLegalize()(lowered)
     lowered = tirx.transform.BF16StorageLegalize()(lowered)
     host_module = codegen.build_module(finalize_host()(lowered), host)
-    cuda = Path(find_cuda_path())
     cc = shlex.split(os.environ.get("CC") or "cc")
-    includes = [*tvm_ffi.libinfo.include_paths(), cuda / "include"]
-    flags = [
-        "-std=gnu11",
-        "-O2",
-        "-fPIC",
-        "-Werror=implicit-function-declaration",
-        "-Werror=incompatible-pointer-types",
-        *[f"-I{path}" for path in includes],
-    ]
     with tempfile.TemporaryDirectory() as scratch:
         work = Path(scratch)
         if host.kind.name == "c":
+            includes = [*tvm_ffi.libinfo.include_paths(), Path(find_cuda_path()) / "include"]
             # Generic C codegen spells the IEEE binary16 type "half".
             (work / "host.c").write_text(
                 "#ifdef __FLT16_MANT_DIG__\ntypedef _Float16 half;\n#endif\n"
@@ -96,7 +87,12 @@ def build_cuda_host_object(mod, *, cubin: bytes, target) -> bytes:
             subprocess.run(
                 [
                     *cc,
-                    *flags,
+                    "-std=gnu11",
+                    "-O2",
+                    "-fPIC",
+                    "-Werror=implicit-function-declaration",
+                    "-Werror=incompatible-pointer-types",
+                    *[f"-I{path}" for path in includes],
                     "-fno-strict-aliasing",
                     f"-I{libinfo.find_include_path()}",
                     "-c",
@@ -109,13 +105,6 @@ def build_cuda_host_object(mod, *, cubin: bytes, target) -> bytes:
             )
         else:
             host_module.write_to_file(str(work / "host.o"))
-        (work / "device.cubin").write_bytes(cubin)
-        # The image owns the lazy library handle. Only the assembler sees the cubin.
-        subprocess.run(
-            [*cc, *flags, "-c", str(Path(__file__).with_name("host_image.c")), "-o", "image.o"],
-            cwd=work,
-            check=True,
-        )
         # ORC cannot resolve hidden compiler-rt/libgcc helpers from the process.
         compiler_rt = subprocess.check_output([*cc, "-print-libgcc-file-name"], text=True).strip()
         subprocess.run(
@@ -127,7 +116,6 @@ def build_cuda_host_object(mod, *, cubin: bytes, target) -> bytes:
                 # Keep it zero so ORC does not map the notes over unwind records.
                 "-Wl,--section-start=.gnu.build.attributes=0",
                 "host.o",
-                "image.o",
                 compiler_rt,
                 "-o",
                 "wrapper.o",

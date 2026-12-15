@@ -77,7 +77,7 @@ inline Expr ConstHandle(int64_t value, Location loc = UnknownLoc()) {
 }
 
 /*!
- * \brief Return the address of a tensor element or addressable variable.
+ * \brief Return the address of a tensor element, addressable variable or host function.
  *
  * Arguments, in order:
  * - args[0]: obj, The referenced object.
@@ -114,7 +114,10 @@ TVM_TIRX_DLL const Op& prefetch_op();
 TVM_TIRX_DLL const Op& ptr_byte_offset_op();
 
 /*!
- * \brief Create a function local static handle that iniitalizes to nullptr.
+ * \brief Return the address of a null-initialized static handle.
+ *
+ * Without arguments each site gets its own storage. On C and LLVM hosts an
+ * optional StringImm key shares a slot across functions in the same module.
  */
 TVM_TIRX_DLL const Op& static_handle_op();
 

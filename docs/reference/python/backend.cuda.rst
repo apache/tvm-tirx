@@ -118,9 +118,15 @@ defaults to the current TVM-FFI stream for the device.
 
 Both ``host="llvm"`` and ``host="c"`` use the same lowering. The generated
 wrapper selects the device, resolves each kernel in the current context,
-prepares the arguments and calls ``cuLaunchKernelEx``. The embedded image
-owns a CUDA library handle initialized on first use. Both builds use a
-native C compiler and the CUDA headers to package the image.
+prepares the arguments and calls ``cuLaunchKernelEx``. Both backends emit
+the cubin as read-only bytes in the host object. All launch sites in a
+module share one lazily initialized CUDA library. A failed initialization
+can be retried. The module destructor releases the library on unload.
+Keep the module alive until all work launched from it has finished.
+
+Both paths use a native compiler driver for the final relocatable link.
+The C path also needs the CUDA headers to compile the wrapper. The LLVM
+path emits the host object directly.
 
 Link the object into a shared library with TVM-FFI, the CUDA driver and
 cudart. Deployment requires no TIRx runtime. For in-process execution with
@@ -132,6 +138,23 @@ those libraries visible to the process, use TVM-FFI ORC.
 
    module = tvm_ffi_orcjit.default_session().load_module(obj)
    module["wrapper"](x, y)  # Given CUDA tensors x and y.
+
+Checked CUDA calls
+------------------
+
+In a standalone wrapper, use ``T.cuda.driver_call`` for functions returning
+``CUresult`` and ``T.cuda.runtime_call`` for functions returning ``cudaError_t``.
+For example, these statements select the device and initialize the driver.
+
+.. code-block:: python
+
+   T.evaluate(T.cuda.driver_call("cuInit", 0))
+   T.evaluate(T.cuda.runtime_call("cudaSetDevice", 0))
+
+``LowerCUDAHostLaunch(cubin)`` expands each checked statement into one
+external C call and a branch on its status. Failure raises a TVM-FFI error
+with the API name and CUDA error string. For functions returning data or
+calls whose status the wrapper handles itself, use ``T.call_extern``.
 
 Standalone CUDA C++ export
 --------------------------

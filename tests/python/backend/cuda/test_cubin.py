@@ -107,7 +107,7 @@ def test_same_lowered_host_ir_for_c_and_llvm():
     )
     host, devices = _split_host_device_modules(pipeline(mod))
     assert not devices and "call_ffi_kernel" in host.script()
-    shared = finalize_host()(LowerCUDAHostLaunch()(host))
+    shared = finalize_host()(LowerCUDAHostLaunch(b"\x00\xfftest\x00")(host))
     assert "call_ffi_kernel" not in shared.script()
 
     # Feed the very same IRModule to both ordinary code generators.
@@ -116,7 +116,16 @@ def test_same_lowered_host_ir_for_c_and_llvm():
         "ll"
     )
     assert c.count("#include <cuda.h>") == 1
+    assert c.count("static void* __tvm_static_handle") == 1
+    assert "static int32_t __tirx_load_library(" in c
+    assert "__attribute__((destructor))" in c
+    assert "@llvm.global_dtors" in llvm
+    assert "cuda_check" not in shared.script()
+    assert "cuLibraryLoadData" in shared.script() and "cuLibraryUnload" in shared.script()
     for symbol in (
+        "cuLibraryLoadData",
+        "cuLibraryUnload",
+        "TVMFFIHandleInitOnce",
         "cudaSetDevice",
         "cudaGetDevice",
         "cuLibraryGetKernel",
@@ -133,6 +142,37 @@ def test_same_lowered_host_ir_for_c_and_llvm():
         "TVMFFIEnvModLookupFromImports",
     ):
         assert old not in c and old not in llvm
+
+
+def test_checked_cuda_calls():
+    """Only explicitly checked statements receive a CUDA error branch."""
+    from tvm_tirx.backend.cuda.transform import LowerCUDAHostLaunch
+
+    @T.function
+    def calls(device: T.handle):
+        T.evaluate(T.cuda.runtime_call("cudaGetDevice", device))
+        T.evaluate(T.cuda.driver_call("cuDeviceGet", device, 0))
+        T.evaluate(T.call_extern("other_api", device, ty="int32"))
+
+    mod = tvm_tirx.IRModule.from_expr(calls)
+    lowered = LowerCUDAHostLaunch(b"")(mod)
+    text = lowered.script()
+    assert text.count("TVMFFIErrorSetRaisedFromCStrParts") == 2
+    assert "cudaGetErrorString" in text and "cuGetErrorString" in text
+    assert "other_api" in text and "cuda_check" not in text
+    assert "cuLibraryLoadData" not in text and "cuLibraryUnload" not in text
+
+    @T.function
+    def bad_use(device: T.handle) -> T.int32:
+        return T.cuda.runtime_call("cudaGetDevice", device)
+
+    @T.function
+    def nested_call():
+        T.evaluate(T.cuda.runtime_call("cudaSetDevice", T.cuda.driver_call("cuInit", 0)))
+
+    for invalid in (bad_use, nested_call):
+        with pytest.raises(ValueError, match="must be used as a statement"):
+            LowerCUDAHostLaunch(b"")(tvm_tirx.IRModule.from_expr(invalid))
 
 
 @pytest.fixture(scope="module")
@@ -204,9 +244,12 @@ def test_standalone_raw_cubin(host_kind, cubin, tmp_path, monkeypatch):
         monkeypatch.setattr(tvm_tirx.support.nvcc, "_compile_cuda_nvrtc", unexpected)
         monkeypatch.setattr(tvm_tirx.support.nvcc, "_compile_cuda_nvcc", unexpected)
         obj = build_cuda_host_object(wrapper, target=target, cubin=cubin)
-        assert cubin in obj
+        assert obj.count(cubin) == 1
         path = tmp_path / "wrapper.o"
         path.write_bytes(obj)
+        # ORC's ELF platform only schedules finalization for modules with an init entry.
+        sections = subprocess.check_output(["readelf", "-SW", path], text=True)
+        assert ".init_array" in sections and ".fini_array" in sections
         # Find the relocation in the compiled wrapper (the compute block may be outlined).
         disasm = subprocess.check_output(["objdump", "-dr", path], text=True)
         blocks = re.split(r"(?m)^[0-9a-f]+ <([^>]+)>:$", disasm)
@@ -218,6 +261,7 @@ def test_standalone_raw_cubin(host_kind, cubin, tmp_path, monkeypatch):
         assert "TVMBackend" not in relocs and "TVMFFIEnvModLookupFromImports" not in relocs
         assert "tirx_cuda_prepare_launch" not in relocs and "tirx_cuda_set_device" not in relocs
         assert "cuFuncSetAttribute" in relocs and "cuDeviceGetAttribute" in relocs
+        assert "TVMFFIHandleInitOnce" in relocs and "tirx_cuda_library" not in relocs
         assert "cuLibraryLoadData" in relocs and "cuLibraryUnload" in relocs
         subprocess.run(
             [
@@ -339,3 +383,36 @@ def test_direct_launch_configuration(host, cubin):
         np.testing.assert_array_equal(y.numpy(), [42])
     finally:
         dev.free_raw_stream(stream)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(sys.platform != "linux" or not env.has_cuda(), reason="requires Linux and CUDA")
+@pytest.mark.parametrize("host", ["c", "llvm"])
+def test_checked_cuda_call_recovery(host, cubin):
+    """Exercise Driver and Runtime errors before a valid launch on the same object."""
+
+    @T.function
+    def checked(
+        x: T.Tensor((1,), T.float32), y: T.Tensor((1,), T.float32), ordinal: T.int32, mode: T.int32
+    ):
+        if mode == 0:
+            T.evaluate(T.cuda.runtime_call("cudaSetDevice", ordinal))
+        else:
+            device = T.stack_alloca("shape", 1)
+            T.evaluate(
+                T.cuda.driver_call("cuDeviceGet", T.reinterpret(device, ty="handle"), ordinal)
+            )
+        T.cuda.launch("add_one", (x.data, y.data, 1), T.cuda.LaunchConfig(grid=1, block=1))
+
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
+    mod = _load_object(build_cuda_host_object(checked, target=target, cubin=cubin))
+    run = mod["checked"]
+    dev = tvm_tirx.cuda(0)
+    x = tvm_tirx.runtime.tensor(np.array([19], dtype="float32"), dev)
+    y = tvm_tirx.runtime.empty((1,), "float32", dev)
+    for mode, api in enumerate(("cudaSetDevice", "cuDeviceGet")):
+        with pytest.raises(RuntimeError, match=api + ": "):
+            run(x, y, -1, mode)
+        run(x, y, 0, mode)
+        dev.sync()
+        np.testing.assert_array_equal(y.numpy(), [20])

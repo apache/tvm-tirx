@@ -64,8 +64,11 @@ class CodeGenCHost : public CodeGenC {
 
   // overload visitor functions
   void Dispatch_(const prim::BroadcastObj* op, std::ostream& os) final;  // NOLINT(*)
-  void Dispatch_(const CallObj* op, std::ostream& os) override;          // NOLINT(*)
-  void Dispatch_(const FloatImmObj* op, std::ostream& os) final;         // NOLINT(*)
+  void Dispatch_(const GenericConstObj* op, std::ostream& os) final;
+  void PrintFunctionSignature(const ffi::String& name, const Function& func,
+                              std::ostream& os) override;
+  void Dispatch_(const CallObj* op, std::ostream& os) override;   // NOLINT(*)
+  void Dispatch_(const FloatImmObj* op, std::ostream& os) final;  // NOLINT(*)
   // overload min and max to use the ternary operator, so we don't rely on the
   // standard library implementations
   void Dispatch_(const prim::MinObj* op, std::ostream& os) final;  // NOLINT(*)
@@ -90,6 +93,7 @@ class CodeGenCHost : public CodeGenC {
   std::string object_frame_ = "NULL", any_frame_ = "NULL";
   int64_t object_frame_count_ = 0, any_frame_count_ = 0;
   bool managed_cleanup_declared_ = false;
+  bool has_dtor_marker_ = false;
   void CheckRuntimeStatus(const std::string& call, const std::string& scratch_result = {});
   void EmitAllocObjectFrame(const CallObj* op, std::ostream& os);
   void EmitAllocAnyFrame(const CallObj* op, std::ostream& os);
@@ -100,6 +104,9 @@ class CodeGenCHost : public CodeGenC {
   void EmitConditionalDecRef(const std::string& object, const std::string& condition);
   std::string EmitFrameArray(const char* name, const char* type, const char* empty, int64_t count);
 
+  std::string FreshGlobal(const std::string& hint);
+  std::unordered_map<std::string, std::string> static_handles_;
+  std::unordered_map<const GenericConstObj*, std::string> byte_constants_;
   std::string module_name_;
   struct PackedGlobalNames {
     std::string handle;

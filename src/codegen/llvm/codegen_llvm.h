@@ -190,6 +190,7 @@ class CodeGenLLVM : public tvm::ExprFunctor<llvm::Value*(const Expr&)>,
     if (auto prim = e.as<PrimExpr>()) return MakeValue(prim.value());
     if (const auto* var = e.as<VarObj>()) return Dispatch_(var);
     if (const auto* call = e.as<CallObj>()) return Dispatch_(call);
+    if (const auto* bytes = e.as<GenericConstObj>()) return Dispatch_(bytes);
     if (const auto* str = e.as<StringImmObj>()) return Dispatch_(str);
     TVM_FFI_THROW(TypeError) << "Cannot lower non-primitive expression " << e->GetTypeKey();
     TVM_FFI_UNREACHABLE();

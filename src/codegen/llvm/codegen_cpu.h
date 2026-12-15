@@ -63,6 +63,7 @@ class CodeGenCPU : public CodeGenLLVM {
  public:
   using CodeGenLLVM::Dispatch;
   using CodeGenLLVM::Dispatch_;
+  llvm::Value* Dispatch_(const GenericConstObj* op) final;
   void Dispatch_(const BindObj* op) override;
   CodeGenCPU();
   virtual ~CodeGenCPU();
@@ -152,6 +153,8 @@ class CodeGenCPU : public CodeGenLLVM {
   llvm::Value* RuntimeTVMParallelLaunch();
   llvm::Value* RuntimeTVMParallelBarrier();
   llvm::Value* CreateStaticHandle();
+  std::unordered_map<std::string, llvm::Value*> static_handles_;
+  std::unordered_map<const GenericConstObj*, llvm::Value*> byte_constants_;
   llvm::Function* CreatePackedFuncInit(const std::string& fname);
   llvm::Value* GetPackedFuncHandle(const std::string& str);
   TypedPointer PackClosureData(const ffi::Array<Var>& fields, uint64_t* num_bytes,
