@@ -1409,5 +1409,72 @@ def test_llvm_min_max_nan_preserving(dtype, lanes):
     )
 
 
+@pytest.mark.skipif(not env.has_llvm(), reason="need llvm")
+@pytest.mark.parametrize("lanes", [1, 4])
+def test_llvm_cast_float64_to_float16(lanes):
+    # Cover normals, signed zero, infinities, NaN, overflow, subnormals,
+    # ties-to-even, and double-rounding boundaries (where f64->f32->f16 differs
+    # from single-rounded f64->f16).
+    values = np.array(
+        [
+            1.0,
+            -0.263427734375,
+            3.141592653589793,
+            0.0,
+            -0.0,
+            np.inf,
+            -np.inf,
+            np.nan,
+            65504.0,
+            65519.0,
+            65520.0,
+            -65520.0,
+            65520.0 + 1.0,
+            2.0**-14,
+            2.0**-14 - 2.0**-25,
+            2.0**-15,
+            2.0**-24,
+            2.0**-25,
+            (2.0**-25) * (1.0 + 2.0**-52),
+            1.0 + 2.0**-10 + 2.0**-11 - 2.0**-40,
+        ],
+        dtype=np.float64,
+    )
+    n = len(values)
+
+    @T.function
+    def main(A: T.Tensor((n,), "float64"), B: T.Tensor((n,), "float16")):
+        for outer in range(n // lanes):
+            for lane in T.vectorized(lanes):
+                B[outer * lanes + lane] = T.cast(A[outer * lanes + lane], "float16")
+
+    compiled = tvm_tirx.compile(main, target="llvm")
+    llvm_ir = compiled.mod.inspect_source("ll")
+    assert "@__truncdfhf2(double %a0)" in llvm_ir
+
+    out = tvm_tirx.runtime.empty((n,), "float16")
+    compiled(tvm_tirx.runtime.tensor(values), out)
+    got = out.numpy()
+    with np.errstate(over="ignore"):
+        expected = values.astype(np.float16)
+    nan_mask = np.isnan(expected)
+    np.testing.assert_array_equal(np.isnan(got), nan_mask)
+    np.testing.assert_array_equal(
+        got.view(np.uint16)[~nan_mask], expected.view(np.uint16)[~nan_mask]
+    )
+
+    if lanes == 1 and "x86" in llvm.get_targets():
+        # Cross-compile both x86 ABIs to confirm __truncdfhf2 matches the target ABI.
+        ir_fp16_abi = tvm_tirx.compile(
+            main, target={"kind": "llvm", "mtriple": "x86_64-linux-gnu", "mattr": ["+sse2"]}
+        ).mod.inspect_source("ll")
+        assert "define weak dso_local half @__truncdfhf2(double %a0)" in ir_fp16_abi
+
+        ir_int_abi = tvm_tirx.compile(
+            main, target={"kind": "llvm", "mtriple": "i686-linux-gnu", "mattr": ["-sse2"]}
+        ).mod.inspect_source("ll")
+        assert "define weak dso_local i16 @__truncdfhf2(double %a0)" in ir_int_abi
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()

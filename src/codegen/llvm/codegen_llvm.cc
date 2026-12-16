@@ -224,8 +224,8 @@ void CodeGenLLVM::InitTarget() {
     native_vector_bits_ = llvm_target_->GetVectorWidth();
   }
   bool use_float16_abi = false;
-  // For conversions between _Float16 and float, LLVM uses runtime functions
-  // __extendhfsf2 and __truncsfhf2.  On X86 up until version 14, LLVM used
+  // For conversions between _Float16 and float/double, LLVM uses runtime functions
+  // __extendhfsf2, __truncsfhf2, and __truncdfhf2.  On X86 up until version 14, LLVM used
   // "uint16_t" for representing _Float16. Starting with LLVM 15, half-precision
   // values can be passed in XMM registers (i.e. as floating-point). This happens
   // when the compilation target has SSE2 enabled (either directly, or by enabling
@@ -1189,13 +1189,15 @@ void CodeGenLLVM::SetTargetAttributes(llvm::Function* func) {
 }
 
 void CodeGenLLVM::EmitFloat16ConversionBuiltins(bool use_float16_abi) {
-  // The LLVM IR for these function was obtained by compiling
+  // The LLVM IR for these functions was obtained by compiling
   //
   // For integer ABI:
   // __truncXfYf2__<float, uint32_t, 23, uint16_t, uint16_t, 10>(a);
+  // __truncXfYf2__<double, uint64_t, 52, uint16_t, uint16_t, 10>(a);
   // __extendXfYf2__<uint16_t, uint16_t, 10, float, uint32_t, 23>(a);
   // For floating-point ABI:
   // __truncXfYf2__<float, uint32_t, 23, _Float16, uint16_t, 10>(a);
+  // __truncXfYf2__<double, uint64_t, 52, _Float16, uint16_t, 10>(a);
   // __extendXfYf2__<_Float16, uint16_t, 10, float, uint32_t, 23>(a);
 
   static const char trunc_body[] =  // __truncsfhf2
@@ -1270,6 +1272,80 @@ void CodeGenLLVM::EmitFloat16ConversionBuiltins(bool use_float16_abi) {
       "  %v40 = and i32 %v39, 32768\n"
       "  %v41 = or i32 %v38, %v40\n"
       "  %vlast = trunc i32 %v41 to i16\n";
+
+  static const char truncdf_body[] =  // __truncdfhf2
+      "  %v0 = bitcast double %a0 to i64\n"
+      "  %v1 = and i64 %v0, 9223372036854775807\n"
+      "  %v2 = add nsw i64 %v1, -4544132024016830464\n"
+      "  %v3 = add nsw i64 %v1, -4679240012837945344\n"
+      "  %v4 = icmp ult i64 %v2, %v3\n"
+      "  br i1 %v4, label %b1, label %b5\n"
+      "b1:\n"
+      "  %v5 = lshr i64 %v1, 42\n"
+      "  %v6 = trunc i64 %v5 to i16\n"
+      "  %v7 = add i16 %v6, 16384\n"
+      "  %v8 = and i64 %v1, 4398046511103\n"
+      "  %v9 = icmp ugt i64 %v8, 2199023255552\n"
+      "  br i1 %v9, label %b2, label %b3\n"
+      "b2:\n"
+      "  %v10 = add i16 %v6, 16385\n"
+      "  br label %b13\n"
+      "b3:\n"
+      "  %v11 = icmp eq i64 %v8, 2199023255552\n"
+      "  br i1 %v11, label %b4, label %b13\n"
+      "b4:\n"
+      "  %v12 = and i16 %v6, 1\n"
+      "  %v13 = add i16 %v12, %v7\n"
+      "  br label %b13\n"
+      "b5:\n"
+      "  %v14 = icmp ugt i64 %v1, 9218868437227405312\n"
+      "  br i1 %v14, label %b6, label %b7\n"
+      "b6:\n"
+      "  %v15 = lshr i64 %v1, 42\n"
+      "  %v16 = trunc i64 %v15 to i16\n"
+      "  %v17 = and i16 %v16, 511\n"
+      "  %v18 = or i16 %v17, 32256\n"
+      "  br label %b13\n"
+      "b7:\n"
+      "  %v19 = icmp ugt i64 %v1, 4679240012837945343\n"
+      "  br i1 %v19, label %b13, label %b8\n"
+      "b8:\n"
+      "  %v20 = icmp ult i64 %v1, 4309944843393564672\n"
+      "  br i1 %v20, label %b13, label %b9\n"
+      "b9:\n"
+      "  %v21 = lshr i64 %v1, 52\n"
+      "  %v22 = sub nsw i64 1009, %v21\n"
+      "  %v23 = and i64 %v0, 4503599627370495\n"
+      "  %v24 = or i64 %v23, 4503599627370496\n"
+      "  %v25 = add nsw i64 %v21, -945\n"
+      "  %v26 = shl i64 %v24, %v25\n"
+      "  %v27 = icmp ne i64 %v26, 0\n"
+      "  %v28 = lshr i64 %v24, %v22\n"
+      "  %v29 = zext i1 %v27 to i64\n"
+      "  %v30 = lshr i64 %v28, 42\n"
+      "  %v31 = trunc i64 %v30 to i16\n"
+      "  %v32 = and i64 %v28, 4398046511103\n"
+      "  %v33 = or i64 %v32, %v29\n"
+      "  %v34 = icmp ugt i64 %v33, 2199023255552\n"
+      "  br i1 %v34, label %b10, label %b11\n"
+      "b10:\n"
+      "  %v35 = add nuw nsw i16 %v31, 1\n"
+      "  br label %b13\n"
+      "b11:\n"
+      "  %v36 = icmp eq i64 %v33, 2199023255552\n"
+      "  br i1 %v36, label %b12, label %b13\n"
+      "b12:\n"
+      "  %v37 = and i16 %v31, 1\n"
+      "  %v38 = add nuw nsw i16 %v37, %v31\n"
+      "  br label %b13\n"
+      "b13:\n"
+      "  %v39 = phi i16 [ %v18, %b6 ], [ %v10, %b2 ], [ %v13, %b4 ], [ %v7, %b3 ],\n"
+      "                 [ 31744, %b7 ], [ 0, %b8 ], [ %v35, %b10 ], [ %v38, %b12 ],\n"
+      "                 [ %v31, %b11 ]\n"
+      "  %v40 = lshr i64 %v0, 48\n"
+      "  %v41 = trunc i64 %v40 to i16\n"
+      "  %v42 = and i16 %v41, -32768\n"
+      "  %vlast = or i16 %v39, %v42\n";
 
   static const char extend_body[] =  // __extendhfsf2
       "  %v1 = and i16 %vinp, 32767\n"
@@ -1349,13 +1425,17 @@ void CodeGenLLVM::EmitFloat16ConversionBuiltins(bool use_float16_abi) {
   std::string trunc_header = "define weak dso_local " + short_type +
                              " @__truncsfhf2(float %a0) local_unnamed_addr #0 " + section +
                              "{\nb0:\n";
+  std::string truncdf_header = "define weak dso_local " + short_type +
+                               " @__truncdfhf2(double %a0) local_unnamed_addr #0 " + section +
+                               "{\nb0:\n";
   std::string trunc_return = "  ret " + short_type + " %vres\n}\n";
 
   std::string extend_header = "define weak dso_local float @__extendhfsf2(" + short_type +
                               " %a0) local_unnamed_addr #0 " + section + "{\nb0:\n";
 
-  // truncate = trunc_header + trunc_body + short_cast_out + trunc_return
-  // extend   = extend_header + short_cast_in + extend_body
+  // truncate_sf = trunc_header + trunc_body + short_cast_out + trunc_return
+  // truncate_df = truncdf_header + truncdf_body + short_cast_out + trunc_return
+  // extend      = extend_header + short_cast_in + extend_body
 
   std::string attributes = "attributes #0 = { nounwind readnone \"target-cpu\"=\"" +
                            llvm_target_->GetCPU() + "\" \"target-features\"=\"" +
@@ -1365,6 +1445,7 @@ void CodeGenLLVM::EmitFloat16ConversionBuiltins(bool use_float16_abi) {
   std::string module_ir = "target triple = \"" + llvm_target_->GetTargetTriple() + "\"\n" +
                           "target datalayout = \"" + data_layout.getStringRepresentation() +
                           "\"\n" + trunc_header + trunc_body + short_cast_out + trunc_return +
+                          truncdf_header + truncdf_body + short_cast_out + trunc_return +
                           extend_header + short_cast_in + extend_body + attributes;
 
   auto builtins_module = llvm_target_->GetInstance().ParseIR(module_ir);
