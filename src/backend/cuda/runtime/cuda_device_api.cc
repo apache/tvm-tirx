@@ -454,14 +454,39 @@ class CUDADeviceAPI final : public DeviceAPI {
 
     if (dev.device_type == kDLCUDAHost) {
       VLOG(1) << "freeing host memory";
-      TVM_FFI_CHECK_CUDA_ERROR(cudaFreeHost(ptr));
+      cudaError_t err = cudaFreeHost(ptr);
+      if (err != cudaSuccess && err != cudaErrorCudartUnloading) {
+        TVM_FFI_CHECK_CUDA_ERROR(err);
+      }
     } else {
-      // Tensor and workspace cleanup can run from a destructor.  Releasing an
-      // allocation on another device must not change the caller's ambient
-      // CUDA device.
-      ffi::CUDADeviceGuard device_guard(dev.device_id);
+      // Tensor and workspace cleanup can run from a destructor, including during
+      // process exit when the CUDA runtime is already unloading. Avoid throwing
+      // on cudaErrorCudartUnloading and preserve the caller's ambient CUDA device.
+      int previous_device = -1;
+      cudaError_t get_err = cudaGetDevice(&previous_device);
+      if (get_err == cudaErrorCudartUnloading) {
+        return;
+      }
+      TVM_FFI_CHECK_CUDA_ERROR(get_err);
+      if (previous_device != dev.device_id) {
+        cudaError_t set_err = cudaSetDevice(dev.device_id);
+        if (set_err == cudaErrorCudartUnloading) {
+          return;
+        }
+        TVM_FFI_CHECK_CUDA_ERROR(set_err);
+      }
       VLOG(1) << "freeing device memory";
-      TVM_FFI_CHECK_CUDA_ERROR(cudaFree(ptr));
+      cudaError_t free_err = cudaFree(ptr);
+      if (previous_device != dev.device_id) {
+        cudaError_t restore_err = cudaSetDevice(previous_device);
+        if (restore_err != cudaSuccess && restore_err != cudaErrorCudartUnloading &&
+            free_err == cudaSuccess) {
+          free_err = restore_err;
+        }
+      }
+      if (free_err != cudaSuccess && free_err != cudaErrorCudartUnloading) {
+        TVM_FFI_CHECK_CUDA_ERROR(free_err);
+      }
     }
   }
 
