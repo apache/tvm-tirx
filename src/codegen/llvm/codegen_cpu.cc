@@ -38,6 +38,7 @@
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/GlobalVariable.h>
+#include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/MDBuilder.h>
@@ -86,6 +87,8 @@ void CodeGenCPU::Init(const std::string& module_name, LLVMTarget* llvm_target,
   system_lib_prefix_ = system_lib_prefix;
   dbg_info_ = CreateDebugInfo(module_.get());
   func_handle_map_.clear();
+  static_handles_.clear();
+  byte_constants_.clear();
   func_handle_init_map_.clear();
   export_system_symbols_.clear();
 
@@ -244,6 +247,11 @@ void CodeGenCPU::AddFunction(const GlobalVar& gvar, const Function& func) {
   di_subprogram_ = CreateDebugFunction(gvar, func);
   EmitDebugLocation(func->loc);
   CodeGenLLVM::AddFunction(gvar, func);
+  if (func->HasNonzeroAttr("tirx.is_global_dtor")) {
+    TVM_FFI_CHECK(func->params.empty() && function_->getReturnType()->isVoidTy(), ValueError)
+        << "A module destructor must have signature void(void)";
+    llvm::appendToGlobalDtors(*module_, function_, 65535);
+  }
   if (f_tvm_register_system_symbol_ != nullptr) {
     if (auto global_symbol = func->GetAttr(tvm::attr::kGlobalSymbol)) {
       export_system_symbols_.emplace_back(
@@ -1009,7 +1017,10 @@ llvm::Value* CodeGenCPU::RuntimeTVMParallelBarrier() {
 }
 
 void CodeGenCPU::AddStartupFunction() {
-  if (!target_c_runtime_) {
+  // ELF ORC only tracks modules with an init entry for finalization.
+  bool needs_init = module_->getNamedGlobal("llvm.global_dtors") &&
+                    llvm_target_->GetOrCreateTargetMachine()->getTargetTriple().isOSBinFormatELF();
+  if (!target_c_runtime_ || needs_init) {
     llvm::FunctionType* ftype = llvm::FunctionType::get(t_void_, {}, false);
     function_ = llvm::Function::Create(ftype, llvm::Function::InternalLinkage,
                                        "__tvm_module_startup", module_.get());
@@ -1021,6 +1032,10 @@ void CodeGenCPU::AddStartupFunction() {
       llvm::Value* name = GetConstString(kv.first);
       builder_->CreateCall(f_tvm_register_system_symbol_,
                            {name, builder_->CreateBitCast(kv.second, t_void_p_)});
+    }
+    if (needs_init && export_system_symbols_.empty()) {
+      // Retain a no-op constructor even after global optimization.
+      builder_->CreateCall(ftype, llvm::InlineAsm::get(ftype, "", "", true));
     }
     llvm::appendToGlobalCtors(*module_, function_, 65535);
     builder_->CreateRet(nullptr);
@@ -1243,7 +1258,31 @@ llvm::Value* CodeGenCPU::CreateConditionalDecRef(llvm::Value* object, llvm::Valu
   return ConstInt32(0);
 }
 
+llvm::Value* CodeGenCPU::Dispatch_(const GenericConstObj* op) {
+  TVM_FFI_CHECK(op->ty.as<PtrTypeObj>() && op->value.as<ffi::Bytes>(), TypeError)
+      << "Expected a pointer to constant bytes";
+  auto [it, inserted] = byte_constants_.try_emplace(op);
+  if (inserted) {
+    auto bytes = op->value.cast<ffi::Bytes>();
+    auto data = llvm::ConstantDataArray::getString(
+        module_->getContext(), llvm::StringRef(bytes.data(), bytes.size()), false);
+    auto* global = new llvm::GlobalVariable(*module_, data->getType(), true,
+                                            llvm::GlobalValue::PrivateLinkage, data, "__tvm_bytes");
+    global->setAlignment(llvm::Align(64));
+    if (llvm_target_->GetOrCreateTargetMachine()->getTargetTriple().isOSBinFormatELF()) {
+      global->setSection(".rodata.tirx_bytes");
+    }
+    it->second = llvm::ConstantExpr::getPointerCast(global, t_void_p_);
+  }
+  return it->second;
+}
+
 llvm::Value* CodeGenCPU::CreateIntrinsic(const CallObj* op) {
+  if (op->op.same_as(tirx::address_of_op()) && op->args[0].as<GlobalVarObj>()) {
+    auto it = functions_.find(op->args[0].as<GlobalVarObj>());
+    TVM_FFI_CHECK(it != functions_.end(), ValueError) << "Undefined function " << op->args[0];
+    return it->second;
+  }
   if (op->op.same_as(tirx::alloc_object_frame_op()) || op->op.same_as(tirx::alloc_any_frame_op())) {
     return CreateIntrinAllocManagedFrame(op);
   }
@@ -1265,7 +1304,11 @@ llvm::Value* CodeGenCPU::CreateIntrinsic(const CallObj* op) {
     return builder_->CreateCall(callee,
                                 {MakeValue(parallel_env_.task_id.value()), parallel_env_.penv});
   } else if (op->op.same_as(tirx::static_handle_op())) {
-    return CreateStaticHandle();
+    TVM_FFI_CHECK_LE(args.size(), 1U, ValueError);
+    if (args.empty()) return CreateStaticHandle();
+    auto& slot = static_handles_[args[0].as_or_throw<StringImm>()->value];
+    if (!slot) slot = CreateStaticHandle();
+    return slot;
   } else if (op->op.same_as(tirx::throw_last_error_op())) {
     EmitManagedErrorCleanup();
     builder_->CreateRet(ConstInt32(-1));

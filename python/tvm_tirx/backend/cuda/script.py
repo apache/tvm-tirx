@@ -26,7 +26,6 @@ from tvm_tirx.script.ir_builder.base import auto_emit_void_call as _auto_emit_vo
 from . import layout as layout
 from .axis import Axis as Axis
 from .backend_config import BackendConfig as BackendConfig
-from .cubin import _check_kernel_symbol
 from .launch import AccessPolicyWindow as AccessPolicyWindow
 from .launch import KernelAttributes as KernelAttributes
 from .launch import LaunchCompletionEvent as LaunchCompletionEvent
@@ -41,15 +40,38 @@ from .tile.instructions import make_namespace as _make_tensor_namespace
 # pylint: disable=protected-access
 
 
+def _checked_call(api, name, args):
+    from tvm_tirx.tirx.op import call_extern
+
+    if not isinstance(name, str) or not name.isascii() or not name.isidentifier():
+        raise ValueError(f"Expected a CUDA C function name, got {name!r}")
+    return call_extern(name, *args, ty="int32", attrs={"cuda_check": api})
+
+
+def driver_call(name: str, *args):
+    """Call a CUresult API as a statement in a standalone host wrapper.
+
+    Use with T.evaluate. LowerCUDAHostLaunch checks the result and reports
+    errors through TVM-FFI. Use T.call_extern for APIs returning other types.
+    """
+    return _checked_call("driver", name, args)
+
+
+def runtime_call(name: str, *args):
+    """Call a cudaError_t API with the same checked statement contract as driver_call."""
+    return _checked_call("runtime", name, args)
+
+
 def launch(kernel: str, args, config: LaunchConfig):
     """Launch a named CUDA kernel from host TVMScript on the configured grid.
 
     Pass device pointers and scalars in kernel ABI order. Use
-    :func:`tvm_tirx.backend.cuda.bind_cubin` to supply a precompiled image.
+    :func:`tvm_tirx.backend.cuda.build_cuda_host_object` to embed a precompiled cubin.
     """
     from tvm_tirx.tirx.op import call_ffi_kernel
 
-    _check_kernel_symbol(kernel)
+    if not isinstance(kernel, str) or not kernel.isascii() or not kernel.isidentifier():
+        raise ValueError(f"Expected a CUDA kernel symbol spelled as a C identifier, got {kernel!r}")
     return call_ffi_kernel(kernel, *args, launch=config)
 
 

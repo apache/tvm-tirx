@@ -29,6 +29,7 @@
 #include <tvm/ir/module.h>
 #include <tvm/tirx/function.h>
 #include <tvm/tirx/op/abi.h>
+#include <tvm/tirx/op/memory.h>
 
 #include <algorithm>
 #include <cmath>
@@ -50,6 +51,9 @@ void CodeGenCHost::Init(bool output_ssa, bool emit_asserts, bool emit_fwd_func_d
   emit_asserts_ = emit_asserts;
   emit_fwd_func_decl_ = emit_fwd_func_decl;
   packed_globals_.clear();
+  static_handles_.clear();
+  byte_constants_.clear();
+  has_dtor_marker_ = false;
   decl_stream << "// tvm target: " << target_str << "\n";
   decl_stream << "#include \"tvm/ffi/extra/c_env_api.h\"\n";
   decl_stream << "#include \"tvm/runtime/base.h\"\n";
@@ -67,6 +71,8 @@ void CodeGenCHost::InitFuncState(const Function& func) {
   object_frame_ = any_frame_ = "NULL";
   object_frame_count_ = any_frame_count_ = 0;
   // Keep parameters and locals from shadowing a handle or callback emitted for a prior function.
+  for (const auto& [_, name] : static_handles_) name_supply_->ReserveName(name);
+  for (const auto& [_, name] : byte_constants_) name_supply_->ReserveName(name);
   for (const auto& [_, names] : packed_globals_) {
     name_supply_->ReserveName(names.handle);
     name_supply_->ReserveName(names.initializer);
@@ -95,6 +101,14 @@ void CodeGenCHost::AddFunction(const GlobalVar& gvar, const Function& func,
   }
 
   emit_fwd_func_decl_ = emit_fwd_func_decl;
+  if (func->HasNonzeroAttr("tirx.is_global_dtor") && !has_dtor_marker_) {
+    // ELF ORC only tracks a module for finalization if it has an init entry.
+    // Keep that entry through optimization without doing any eager work.
+    decl_stream << "#ifdef __ELF__\nstatic void __attribute__((constructor)) "
+                << FreshGlobal("__tvm_module_startup")
+                << "(void) { __asm__ volatile(\"\"); }\n#endif\n";
+    has_dtor_marker_ = true;
+  }
   CodeGenC::AddFunction(gvar, func);
   if (func->HasNonzeroAttr(tvm::tirx::attr::kIsEntryFunc.name) && !has_tvm_ffi_main_func_) {
     TVM_FFI_ICHECK(global_symbol.has_value())
@@ -133,6 +147,27 @@ void CodeGenCHost::GenerateForwardFunctionDeclarations(ffi::String global_symbol
     CodeGenSourceBase::PrintType(arg_types[i], fwd_decl_stream);
   }
   fwd_decl_stream << ");\n";
+}
+
+void CodeGenCHost::PrintFunctionSignature(const ffi::String& name, const Function& func,
+                                          std::ostream& os) {
+  // Keep private callbacks local to the object even when multiple modules
+  // with the same helper names are linked into one process.
+  if (func->GetAttr(tvm::attr::kGlobalSymbol) ||
+      func->GetAttr(tvm::attr::kDeclaration).value_or(false)) {
+    PrintFuncPrefix(os);
+  } else {
+    os << "static ";
+  }
+  if (func->HasNonzeroAttr("tirx.is_global_dtor")) {
+    TVM_FFI_CHECK(func->params.empty() && IsVoidType(func->ret_type), ValueError)
+        << "A module destructor must have signature void(void)";
+    os << "__attribute__((destructor)) ";
+  }
+  PrintType(func->ret_type, os);
+  PrintExtraAttrs(func, os);
+  os << " " << name;
+  PrintFunctionParameters(func, os);
 }
 
 void CodeGenCHost::PrintFuncPrefix(std::ostream& os) {  // NOLINT(*)
@@ -301,16 +336,8 @@ std::string CodeGenCHost::PrintGetFuncFromBackend(const std::string& func_name) 
   auto [it, inserted] = packed_globals_.try_emplace(func_name);
   PackedGlobalNames& names = it->second;
   if (inserted) {
-    auto fresh_global = [&](const std::string& hint) {
-      std::string name;
-      do {
-        name = name_supply_->FreshName(hint);
-      } while (func_name_supply_->ContainsName(name));
-      func_name_supply_->ReserveName(name);
-      return name;
-    };
-    names.handle = fresh_global(func_name + "_packed");
-    names.initializer = fresh_global(names.handle + "_init");
+    names.handle = FreshGlobal(func_name + "_packed");
+    names.initializer = FreshGlobal(names.handle + "_init");
     decl_stream << "static void* " << names.handle << " = NULL;\n";
     decl_stream << "static int " << names.initializer << "(void** result) {\n"
                 << "  return TVMFFIEnvModLookupFromImports(" << module_name_ << ", ";
@@ -447,7 +474,54 @@ void CodeGenCHost::EmitDropAnySlot(const CallObj* op, std::ostream& os) {
   os << "0";
 }
 
+std::string CodeGenCHost::FreshGlobal(const std::string& hint) {
+  std::string name;
+  do {
+    name = name_supply_->FreshName(hint);
+  } while (func_name_supply_->ContainsName(name));
+  func_name_supply_->ReserveName(name);
+  return name;
+}
+
+void CodeGenCHost::Dispatch_(const GenericConstObj* op, std::ostream& os) {
+  TVM_FFI_CHECK(op->ty.as<PtrTypeObj>() && op->value.as<ffi::Bytes>(), TypeError)
+      << "Expected a pointer to constant bytes";
+  auto [it, inserted] = byte_constants_.try_emplace(op);
+  if (inserted) {
+    auto bytes = op->value.cast<ffi::Bytes>();
+    it->second = FreshGlobal("__tvm_bytes");
+    // An explicit size omits the string terminator. Fixed-width escapes
+    // preserve embedded NULs without producing a token per byte.
+    decl_stream << "static const unsigned char " << it->second << "[" << bytes.size()
+                << "] __attribute__((aligned(64), section(\".rodata.tirx_bytes\"))) =\n\"";
+    constexpr char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < bytes.size(); ++i) {
+      if (i && i % 64 == 0) decl_stream << "\"\n\"";
+      unsigned char c = bytes.data()[i];
+      decl_stream << "\\x" << hex[c >> 4] << hex[c & 15];
+    }
+    decl_stream << "\";\n";
+  }
+  os << "((void*)" << it->second << ")";
+}
+
 void CodeGenCHost::Dispatch_(const CallObj* op, std::ostream& os) {  // NOLINT(*)
+  if (op->op.same_as(tirx::address_of_op()) && op->args[0].as<GlobalVarObj>()) {
+    os << "(&" << GetFunctionName(op->args[0].as_or_throw<GlobalVar>()) << ")";
+    return;
+  }
+  if (op->op.same_as(tirx::static_handle_op())) {
+    TVM_FFI_CHECK_LE(op->args.size(), 1U, ValueError);
+    std::string anonymous;
+    auto& name =
+        op->args.empty() ? anonymous : static_handles_[op->args[0].as_or_throw<StringImm>()->value];
+    if (name.empty()) {
+      name = FreshGlobal("__tvm_static_handle");
+      decl_stream << "static void* " << name << " = NULL;\n";
+    }
+    os << "(&" << name << ")";
+    return;
+  }
   if (op->op.same_as(tirx::alloc_object_frame_op())) return EmitAllocObjectFrame(op, os);
   if (op->op.same_as(tirx::alloc_any_frame_op())) return EmitAllocAnyFrame(op, os);
   if (op->op.same_as(tirx::retain_any_slot_op())) return EmitRetainAnySlot(op, os);

@@ -49,6 +49,7 @@ Type InferTypeAddressOf(const CallObj* call) {
   if (const auto* load = call->args[0].as<TensorLoadObj>()) {
     return load->source.as_or_throw<TensorVar>().ty()->DataPtrType();
   }
+  if (call->args[0].as<GlobalVarObj>()) return PtrType::VoidPtrType();
   Var variable = call->args[0].as_or_throw<Var>();
   if (auto pointer = variable->ty.as<PtrType>();
       pointer && pointer.value()->element_type.as<TensorMapType>()) {

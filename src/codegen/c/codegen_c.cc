@@ -247,6 +247,8 @@ void CodeGenC::PrintExpr(const Expr& n, std::ostream& os) {  // NOLINT(*)
     PrintExpr(prim.value(), os);
   } else if (auto* var = n.as<VarObj>()) {
     Dispatch_(var, os);
+  } else if (auto* bytes = n.as<GenericConstObj>()) {
+    Dispatch_(bytes, os);
   } else if (auto* str = n.as<StringImmObj>()) {
     Dispatch_(str, os);
   } else if (auto* call = n.as<CallObj>()) {
