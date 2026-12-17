@@ -26,29 +26,6 @@ from pathlib import Path
 from tvm_tirx import tirx
 
 
-def build_cuda_host_object(mod, *, target, cubin: bytes | None = None) -> bytes:
-    """Compile CUDA host TIRx for the native 64-bit Linux CPU.
-
-    Supply one raw cubin for named kernel launches. Host functions that only
-    call the CUDA Driver or Runtime API can omit it.
-    Use a CUDA target with a C or LLVM host. The relocatable ELF exports TVM-FFI
-    entry points. Link it with TVM-FFI, the CUDA driver and cudart,
-    or load it with TVM-FFI ORC after making the CUDA libraries visible.
-    Each launch can specify grid, block, stream and dynamic shared memory.
-    Kernel operand types at each site must match the cubin entry's ABI.
-    """
-    from tvm_tirx import IRModule
-    from tvm_tirx.tirx._compile import _compile
-
-    if isinstance(mod, tirx.Function):
-        mod = IRModule.from_expr(mod)
-    if cubin is not None:
-        if "cuda.cubin" in mod.attrs:
-            raise ValueError("Supply the cubin once, either on the module or as cubin=")
-        mod = mod.with_attr("cuda.cubin", cubin)
-    return _compile(mod, target, "default", cuda_object=True)
-
-
 def _uses_direct_calls(mod, *, named_launches):
     """Recognize checked calls and unresolved launches without claiming device imports."""
     import tvm_ffi
@@ -73,7 +50,7 @@ def _uses_direct_calls(mod, *, named_launches):
     return found
 
 
-def _lower_cuda_host(mod, devices, target, host, *, required):
+def _lower_cuda_host(mod, devices, target, host):
     """Return direct host IR, or None to retain ordinary device and packed calls."""
     from tvm_tirx.backend.cuda.transform import LowerCUDAHostLaunch
 
@@ -87,7 +64,7 @@ def _lower_cuda_host(mod, devices, target, host, *, required):
             and int.from_bytes(image[18:20], "little") == 190
         ):
             raise ValueError("Expected a 64-bit little-endian CUDA ELF cubin")
-    elif not required and not _uses_direct_calls(
+    elif not _uses_direct_calls(
         mod, named_launches=not has_imports and host.kind.name != "cuda_host"
     ):
         return None
@@ -121,7 +98,7 @@ def _link_cuda_host(output, objects, **kwargs):
     cc.create_shared(output, [*objects, *libs], **kwargs)
 
 
-def _emit_cuda_host(mod, host_module, host, *, object_only):
+def _emit_cuda_host(mod, host_module, host):
     """Keep a relocatable object for both JIT and export_library."""
     import tvm_ffi.libinfo
 
@@ -179,8 +156,6 @@ def _emit_cuda_host(mod, host_module, host, *, object_only):
             cwd=work,
             check=True,
         )
-        if object_only:
-            return (work / "wrapper.o").read_bytes()
         names = [
             symbol.removeprefix("__tvm_ffi_")
             for func in mod.functions.values()

@@ -211,7 +211,8 @@ Stmt LowerLaunch(const CallObj* call, GlobalVar init, const ffi::Optional<Functi
       << "Direct host compilation requires a named kernel with a CUDA LaunchConfig";
   std::string kernel = args[0].as<StringImmObj>()->value;
   TVM_FFI_CHECK(launch.has_value(), ValueError)
-      << "CUDA kernel " << kernel << " requires a cubin. Pass cubin=... to build_cuda_host_object.";
+      << "CUDA kernel " << kernel
+      << " requires a cubin. Set the cuda.cubin attribute on the IRModule before compilation.";
   TVM_FFI_CHECK(attrs->kernel_attrs.empty(), ValueError)
       << "Direct CUDA host objects do not yet support kernel attributes for " << kernel;
   std::unordered_map<std::string, Expr> fields;

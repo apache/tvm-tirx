@@ -31,12 +31,7 @@ import tvm_ffi
 
 import tvm_tirx
 import tvm_tirx.testing
-from tvm_tirx.backend.cuda import (
-    build_cuda_host,
-    build_cuda_host_object,
-    export_cuda_host,
-    jit_cuda_host,
-)
+from tvm_tirx.backend.cuda import build_cuda_host, export_cuda_host, jit_cuda_host
 from tvm_tirx.script import ir as I
 from tvm_tirx.script import tirx as T
 from tvm_tirx.testing import env
@@ -124,24 +119,19 @@ def test_cubin_diagnostics():
     header = bytearray(64)
     header[:7] = b"\x7fELF\x02\x01\x01"
     host = target.with_host("c")
-    with pytest.raises(ValueError, match="add_one requires a cubin"):
+    with pytest.raises(ValueError, match=r"add_one requires a cubin.*cuda\.cubin"):
         tvm_tirx.compile(wrapper, target=host)
-    with pytest.raises(ValueError, match="add_one requires a cubin"):
-        build_cuda_host_object(wrapper, target=host)
-    for invalid in (b"\x7fELF", bytes(header)):
+    mod = tvm_tirx.IRModule.from_expr(wrapper)
+    for invalid in (b"\x7fELF", bytes(header), "file.cubin"):
         with pytest.raises(ValueError, match="CUDA ELF cubin"):
-            build_cuda_host_object(wrapper, target=host, cubin=invalid)
+            tvm_tirx.compile(mod.with_attr("cuda.cubin", invalid), target=host)
     header[18:20] = (190).to_bytes(2, "little")
     image = bytes(header)
-    bound = tvm_tirx.IRModule.from_expr(wrapper).with_attr("cuda.cubin", image)
-    with pytest.raises(ValueError, match="Supply the cubin once"):
-        build_cuda_host_object(bound, cubin=image, target=host)
+    bound = mod.with_attr("cuda.cubin", image)
     with pytest.raises(ValueError, match="CUDA device target"):
         tvm_tirx.compile(bound, target="c")
     with pytest.raises(ValueError, match="C or LLVM"):
         tvm_tirx.compile(bound, target=target)
-    with pytest.raises(ValueError, match="CUDA ELF cubin"):
-        tvm_tirx.compile(bound.with_attr("cuda.cubin", "file.cubin"), target=host)
 
     @T.function
     def mixed(x: T.Tensor((32,), T.int32)):
@@ -149,8 +139,6 @@ def test_cubin_diagnostics():
         with T.launch_thread("threadIdx.x", 32) as i:
             x[i] = i
 
-    with pytest.raises(ValueError, match="only host functions"):
-        build_cuda_host_object(mixed, target=host, cubin=image)
     bound_mixed = tvm_tirx.IRModule.from_expr(mixed).with_attr("cuda.cubin", image)
     with pytest.raises(ValueError, match="only host functions"):
         tvm_tirx.compile(bound_mixed, target=host)
@@ -159,8 +147,9 @@ def test_cubin_diagnostics():
     def cooperative(x: T.Tensor((1,), T.int32)):
         T.cuda.launch("fill", (x.data,), T.cuda.LaunchConfig(grid=1, block=1, cooperative=True))
 
+    bound_cooperative = tvm_tirx.IRModule.from_expr(cooperative).with_attr("cuda.cubin", image)
     with pytest.raises(ValueError, match=r"Unsupported direct CUDA launch attributes.*cooperative"):
-        build_cuda_host_object(cooperative, target=host, cubin=image)
+        tvm_tirx.compile(bound_cooperative, target=host)
 
 
 def test_cubin_module_metadata():
@@ -428,7 +417,7 @@ def test_compile_cubin(host, cubin, tmp_path):
 @pytest.mark.gpu
 @pytest.mark.skipif(sys.platform != "linux" or not env.has_cuda(), reason="requires Linux and CUDA")
 @pytest.mark.parametrize("host", ["c", "llvm"])
-def test_checked_calls_without_cubin(host):
+def test_checked_calls_without_cubin(host, tmp_path):
     @T.function
     def query(ordinal: T.int32) -> T.int32:
         T.cuda.driver("cuInit", 0)
@@ -437,7 +426,10 @@ def test_checked_calls_without_cubin(host):
         return T.cuda.runtime("cudaGetDevice", out="int32")
 
     target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
-    obj = build_cuda_host_object(query, target=target)
+    ex = tvm_tirx.compile(query, target=target)
+    path = tmp_path / "query.o"
+    ex.mod.write_to_file(str(path))
+    obj = path.read_bytes()
     for symbol in (
         b"cuLibraryLoadData",
         b"cuLibraryUnload",
@@ -449,7 +441,6 @@ def test_checked_calls_without_cubin(host):
     with pytest.raises(RuntimeError, match="cuDeviceGet"):
         mod["query"](-1)
     assert mod["query"](0) == 0
-    ex = tvm_tirx.compile(query, target=target)
     with pytest.raises(RuntimeError, match="cuDeviceGet"):
         ex["query"](-1)
     assert ex["query"](0) == 0
@@ -497,10 +488,12 @@ def test_standalone_raw_cubin(host_kind, cubin, tmp_path, monkeypatch):
         monkeypatch.setattr(cpp, "build", unexpected)
         monkeypatch.setattr(tvm_tirx.support.nvcc, "_compile_cuda_nvrtc", unexpected)
         monkeypatch.setattr(tvm_tirx.support.nvcc, "_compile_cuda_nvcc", unexpected)
-        obj = build_cuda_host_object(wrapper, target=target, cubin=cubin)
-        assert obj.count(cubin) == 1
+        program = tvm_tirx.IRModule.from_expr(wrapper).with_attr("cuda.cubin", cubin)
+        ex = tvm_tirx.compile(program, target=target)
         path = tmp_path / "wrapper.o"
-        path.write_bytes(obj)
+        ex.mod.write_to_file(str(path))
+        obj = path.read_bytes()
+        assert obj.count(cubin) == 1
         # ORC's ELF platform only schedules finalization for modules with an init entry.
         sections = subprocess.check_output(["readelf", "-SW", path], text=True)
         assert ".init_array" in sections and ".fini_array" in sections
@@ -517,22 +510,7 @@ def test_standalone_raw_cubin(host_kind, cubin, tmp_path, monkeypatch):
         assert "cuFuncSetAttribute" in relocs and "cuDeviceGetAttribute" in relocs
         assert "TVMFFIHandleInitOnce" in relocs and "tirx_cuda_library" not in relocs
         assert "cuLibraryLoadData" in relocs and "cuLibraryUnload" in relocs
-        subprocess.run(
-            [
-                *shlex.split(os.environ.get("CC") or "cc"),
-                "-shared",
-                "-Wl,-z,defs",
-                path,
-                f"-L{ffi_lib}",
-                "-ltvm_ffi",
-                f"-L{cuda / 'lib64'}",
-                "-lcuda",
-                "-lcudart",
-                "-o",
-                library,
-            ],
-            check=True,
-        )
+        ex.export_library(library, options=["-Wl,-z,defs"])
         run = _load_object(obj)["wrapper"]
         dev = tvm_tirx.cuda(0)
         stream = dev.create_raw_stream()
@@ -579,7 +557,7 @@ def test_standalone_raw_cubin(host_kind, cubin, tmp_path, monkeypatch):
 @pytest.mark.gpu
 @pytest.mark.skipif(sys.platform != "linux" or not env.has_cuda(), reason="requires Linux and CUDA")
 @pytest.mark.parametrize("host", ["c", "llvm"])
-def test_standalone_mixed_launch_sites(host, cubin):
+def test_standalone_mixed_launch_sites(host, cubin, tmp_path):
     @T.function
     def mixed_args(
         out: T.Tensor((7,), T.float64), value: T.int32, stream: T.handle, shared: T.int32
@@ -602,9 +580,12 @@ def test_standalone_mixed_launch_sites(host, cubin):
         )
 
     target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
-    obj = build_cuda_host_object(mixed_args, target=target, cubin=cubin)
-    assert obj.count(cubin) == 1
-    run = _load_object(obj)["mixed_args"]
+    program = tvm_tirx.IRModule.from_expr(mixed_args).with_attr("cuda.cubin", cubin)
+    ex = tvm_tirx.compile(program, target=target)
+    path = tmp_path / "mixed.o"
+    ex.mod.write_to_file(str(path))
+    assert path.read_bytes().count(cubin) == 1
+    run = ex["mixed_args"]
     dev = tvm_tirx.cuda(0)
     out = tvm_tirx.runtime.empty((7,), "float64", dev)
     stream = dev.create_raw_stream()
@@ -631,8 +612,9 @@ def test_standalone_16bit_scalar_arguments(host, cubin):
         )
 
     target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
-    obj = build_cuda_host_object(scalar_bits, target=target, cubin=cubin)
-    run = _load_object(obj)["scalar_bits"]
+    program = tvm_tirx.IRModule.from_expr(scalar_bits).with_attr("cuda.cubin", cubin)
+    ex = tvm_tirx.compile(program, target=target)
+    run = ex["scalar_bits"]
     out = tvm_tirx.runtime.empty((2,), "uint16", tvm_tirx.cuda(0))
     run(out, 1.5)
     np.testing.assert_array_equal(out.numpy(), [0x3E00, 0x3FC0])
@@ -664,8 +646,9 @@ def test_direct_launch_configuration(host, cubin):
         )
 
     target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
-    obj = build_cuda_host_object(configured, target=target, cubin=cubin)
-    run = _load_object(obj)["configured"]
+    program = tvm_tirx.IRModule.from_expr(configured).with_attr("cuda.cubin", cubin)
+    ex = tvm_tirx.compile(program, target=target)
+    run = ex["configured"]
     dev = tvm_tirx.cuda(0)
     x = tvm_tirx.runtime.tensor(np.array([41], dtype="float32"), dev)
     y = tvm_tirx.runtime.empty((1,), "float32", dev)
@@ -717,8 +700,9 @@ def test_checked_cuda_call_recovery(host, cubin):
         T.cuda.launch("add_one", (x.data, y.data, 1), T.cuda.LaunchConfig(grid=1, block=1))
 
     target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
-    mod = _load_object(build_cuda_host_object(checked, target=target, cubin=cubin))
-    run = mod["checked"]
+    program = tvm_tirx.IRModule.from_expr(checked).with_attr("cuda.cubin", cubin)
+    ex = tvm_tirx.compile(program, target=target)
+    run = ex["checked"]
     dev = tvm_tirx.cuda(0)
     x = tvm_tirx.runtime.tensor(np.array([19], dtype="float32"), dev)
     y = tvm_tirx.runtime.empty((1,), "float32", dev)

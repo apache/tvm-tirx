@@ -183,11 +183,6 @@ def compile(  # pylint: disable=redefined-builtin
     tvm_tirx.codegen.Executable
         An executable combining both host and device code.
     """
-    return _compile(mod, target, pipeline)
-
-
-def _compile(mod, target, pipeline, *, cuda_object=False):
-    """Share target selection, lowering and codegen with the raw CUDA object exporter."""
     # Convert Function to IRModule
     if isinstance(mod, Function):
         mod = tvm_tirx.IRModule.from_expr(mod)
@@ -246,12 +241,10 @@ def _compile(mod, target, pipeline, *, cuda_object=False):
 
     # Direct launches must be resolved before LowerTVMBuiltin turns them into packed calls.
     direct_host = None
-    if cuda_object or "cuda.cubin" in host_mod.attrs or (target and target.kind.name == "cuda"):
+    if "cuda.cubin" in host_mod.attrs or (target and target.kind.name == "cuda"):
         from tvm_tirx.backend.cuda.host_object import _lower_cuda_host
 
-        direct_host = _lower_cuda_host(
-            host_mod, device_mod_dict, target, target_host, required=cuda_object
-        )
+        direct_host = _lower_cuda_host(host_mod, device_mod_dict, target, target_host)
         if direct_host is not None:
             host_mod = direct_host
 
@@ -267,7 +260,7 @@ def _compile(mod, target, pipeline, *, cuda_object=False):
     if direct_host is not None:
         from tvm_tirx.backend.cuda.host_object import _emit_cuda_host
 
-        return _emit_cuda_host(host_mod, module, target_host, object_only=cuda_object)
+        return _emit_cuda_host(host_mod, module, target_host)
     return Executable(module)
 
 
