@@ -367,6 +367,51 @@ def test_tir_op_bitwise():
     assert isinstance(expr, tirx.BitwiseXor)
 
 
+def test_bitwise_op_preserves_wide_python_ints():
+    mask40 = (1 << 40) - 1
+    x64 = tirx.Var("x64", ty="int64")
+    u32 = tirx.Var("u32", ty="uint32")
+    u64 = tirx.Var("u64", ty="uint64")
+
+    for expr, var, expected, dtype in [
+        (x64 & mask40, x64, mask40, "int64"),
+        (mask40 & x64, x64, mask40, "int64"),
+        (x64 | mask40, x64, mask40, "int64"),
+        (x64 ^ mask40, x64, mask40, "int64"),
+        (x64 & -(1 << 40), x64, -(1 << 40), "int64"),
+        ((1 << 40) >> x64, x64, 1 << 40, "int64"),
+        ((1 << 40) << x64, x64, 1 << 40, "int64"),
+        (u32 & 0x80000000, u32, 0x80000000, "uint32"),
+        (u32 & 0xFFFFFFFF, u32, 0xFFFFFFFF, "uint32"),
+        (u64 & mask40, u64, mask40, "uint64"),
+        (u64 & (1 << 63), u64, 1 << 63, "uint64"),
+        ((1 << 63) | u64, u64, 1 << 63, "uint64"),
+        (u64 & 0xFFFFFFFFFFFFFFFF, u64, 0xFFFFFFFFFFFFFFFF, "uint64"),
+    ]:
+        const_operand = expr.b if expr.a.same_as(var) else expr.a
+        assert expr.ty.dtype == dtype
+        assert const_operand.ty.dtype == dtype
+        assert int(const_operand.value) == expected
+
+    # Both operands are Python ints: preserve 64-bit constant folding.
+    folded = tirx.bitwise_and(1 << 40, (1 << 40) | 1)
+    assert folded.ty.dtype == "int64"
+    assert int(folded.value) == (1 << 40)
+
+    # Vector operands broadcast the scalar literal without truncation.
+    v64 = tirx.Var("v64", ty="uint64x4")
+    vexpr = v64 & 0xFFFFFFFFFFFFFFFF
+    assert vexpr.ty.dtype == "uint64x4"
+    assert int(vexpr.b.value.value) == 0xFFFFFFFFFFFFFFFF
+
+    # Out-of-range literals raise ValueError instead of silently truncating to 32-bit int.
+    x32 = tirx.Var("x32", ty="int32")
+    with pytest.raises(ValueError, match="exceeds range of int32"):
+        _ = x32 & mask40
+    with pytest.raises(ValueError, match="exceeds maximum of uint64"):
+        _ = u64 & (1 << 64)
+
+
 def test_tir_op_TVMBackendAllocWorkspace():
     expr = tirx.alloc_workspace(0, 1, 2, 3, 4)
     assert expr.op.name == "tirx.alloc_workspace"
