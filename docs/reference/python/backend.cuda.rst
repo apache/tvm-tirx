@@ -112,12 +112,13 @@ the usual ``tvm_tirx.compile`` entry point.
 of one to three integer expressions for each of ``grid`` and ``block``.
 The axes are x, y, z and missing axes default to 1. Here the tensor length
 and the thread count are known only at execution time. They are ordinary
-IR operands. Supply arguments in kernel ABI order. For a kernel without
-parameters, omit ``args`` or pass ``()``.
+IR operands. Supply a tuple or list in kernel ABI order. For a kernel
+without parameters, omit ``args`` or pass ``()``.
 
-For a compact global tensor with a zero-origin layout, passing ``x`` is
-equivalent to passing ``x.data``. A region or a noncompact layout needs an
-explicit pointer and any strides expected by the kernel. Scalar arguments
+For a compact global tensor variable with a zero-origin layout, passing
+``x`` is equivalent to passing ``x.data``. Bind a tensor-valued expression
+to a variable before passing it. A region or a noncompact layout needs
+an explicit pointer and any strides expected by the kernel. Scalar arguments
 keep their types. Here ``n`` is declared as ``int32`` to match the kernel's
 ``int`` parameter. The compiler does not infer a signature from the cubin.
 
@@ -184,10 +185,17 @@ must specify one, even when the kernel names differ. A qualified launch
 requires a matching entry in ``cuda.cubin`` at compile time. CUDA checks
 the actual kernel name on first use.
 
+The ``cuda.cubin`` attribute selects direct launch lowering. Without an
+image, unqualified calls using ``T.cuda.LaunchConfig`` still follow the
+ordinary packed-call path. A launch configuration alone does not select
+a precompiled image.
+
 On native 64-bit Linux, use a host-only wrapper. Pass temporary device
 storage as a preallocated tensor argument. ``T.alloc_tensor`` requires
 TIRx runtime workspace callbacks and is rejected for standalone wrappers.
-The GPU must support each image that executes.
+A launch without tensor arguments uses the current CUDA context. If the
+calling thread has no context, the wrapper initializes one on the current
+device. The GPU must support each image that executes.
 
 The wrapper supports device pointers, signed and unsigned 8-, 16-, 32- and
 64-bit integers, FP16, BF16, FP32 and FP64. Grid and block dimensions must
@@ -203,9 +211,10 @@ the wrapper checks the device's opt-in limit and configures the function
 before launching it.
 
 Both ``host="llvm"`` and ``host="c"`` use the same lowering. At each
-``T.cuda.launch`` site, the C++ pass packs the variable-length argument
-list into a CUDA ``void**`` array, checks launch dimensions and instantiates
-a TVMScript function with fresh local variables. The template resolves the
+``T.cuda.launch`` site, the C++ pass checks the block dimensions before
+evaluating grid and argument expressions such as ``T.ceildiv(n, threads)``.
+It packs arguments into a CUDA ``void**`` array and instantiates a
+TVMScript function with fresh local variables. The template resolves the
 kernel in the current context, selects the stream, configures shared memory,
 fills in ``CUlaunchConfig`` and calls ``cuLaunchKernelEx``. The pass expands
 the template's checked CUDA calls just like those in user code.
@@ -249,8 +258,10 @@ returning ``CUresult`` and ``T.cuda.runtime`` for CUDA Runtime APIs returning
 argument is an output pointer to a 32-bit integer or an opaque handle,
 use ``out="int32"`` or ``out="handle"`` and supply the remaining arguments.
 The builder allocates a host stack slot and returns a read of that slot.
-If no function in the module launches a named kernel, omit ``cuda.cubin``.
-The resulting object needs no library loader or destructor.
+For a query without a kernel launch, omit ``cuda.cubin``. The resulting
+object needs no library loader or destructor. Checked calls still require
+a CUDA target with a C or LLVM host. Compiling for a CPU-only target
+raises an error so that a CUDA status cannot be silently discarded.
 
 .. code-block:: python
 

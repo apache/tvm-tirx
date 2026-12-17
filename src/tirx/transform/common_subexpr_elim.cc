@@ -88,6 +88,8 @@
 #include <utility>
 #include <vector>
 
+#include "ir_utils.h"
+
 namespace tvm {
 namespace tirx {
 
@@ -482,6 +484,13 @@ class CSEPlanner : public StmtExprVisitor {
 
   using StmtExprVisitor::Visit_;
 
+  ffi::Optional<VisitInterrupt> Visit_(const CallObj* op) override {
+    // Launch lowering validates the block before evaluating dependent grid
+    // and argument expressions. Keep them inside the call until guards exist.
+    if (IsConfiguredKernelCall(op)) return std::nullopt;
+    return StmtExprVisitor::Visit_(op);
+  }
+
   // Binary arithmetic operators (op->a, op->b)
 #define CSE_VISIT_BINARY(NodeType)                                    \
   ffi::Optional<VisitInterrupt> Visit_(const NodeType* op) override { \
@@ -794,6 +803,13 @@ class CSERewriter : public StmtExprMutator {
    */
   UnchangedOr<ffi::Any> Mutate(ffi::AnyView input, InplaceMode inplace_mode) override {
     if (opaque_body_) return StmtExprMutator::Mutate(input, inplace_mode);
+    if (auto* call = input.as<CallObj>(); call && IsConfiguredKernelCall(call)) {
+      // As for opaque regions, remap rebuilt tensor variables without CSE.
+      opaque_body_ = true;
+      auto result = StmtExprMutator::Mutate(input, inplace_mode);
+      opaque_body_ = false;
+      return result;
+    }
     if (auto prim_expr = input.as<PrimExpr>()) {
       auto it = expr_remap_.find(prim_expr.value());
       if (it != expr_remap_.end()) return it->second;

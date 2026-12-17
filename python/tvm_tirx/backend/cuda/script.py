@@ -52,11 +52,16 @@ def default_stream():
 
 
 def _kernel_arg(kernel, index, arg):
-    from tvm_tirx.tirx import TensorType
+    from tvm_tirx.tirx import TensorType, is_tensor_var
 
     if isinstance(arg, _ir.TensorRegion):
         raise TypeError(f"{kernel} argument {index} is a region. Pass an explicit pointer.")
     if isinstance(arg, _ir.Expr) and isinstance(arg.ty, TensorType):
+        if not is_tensor_var(arg):
+            raise TypeError(
+                f"{kernel} argument {index} must be bound to a tensor variable. "
+                "Pass the variable or an explicit pointer."
+            )
         if arg.ty.scope.name != "global" or not arg.ty.has_default_layout():
             raise TypeError(
                 f"{kernel} argument {index} requires a compact global tensor with zero origin. "
@@ -71,8 +76,8 @@ def launch(kernel: str, grid, block, args=(), *, stream=None, dynamic_smem_bytes
 
     Each of ``grid`` and ``block`` accepts an integer expression or a tuple of
     one to three expressions in x, y, z order. Missing dimensions default to 1.
-    Pass arguments in kernel ABI order. Compact global tensors with zero
-    origin pass their data pointers. Scalar widths are preserved. For example,
+    Pass a tuple or list in kernel ABI order. Compact global tensor variables
+    with zero origin pass their data pointers. Scalar widths are preserved. For example,
     ``T.cuda.launch("add_one", T.ceildiv(n, threads), threads, (x, y, n))``.
 
     Pass additional launch fields by keyword. Direct cubin launches support
@@ -80,7 +85,7 @@ def launch(kernel: str, grid, block, args=(), *, stream=None, dynamic_smem_bytes
     the IRModule to raw bytes or a map from symbols to bytes. Use ``"symbol.kernel"``
     to select an image. With one image the kernel name alone is sufficient.
     """
-    from collections.abc import Iterable
+    from tvm_ffi import Array
 
     from tvm_tirx.script.ir_builder.stmt import unpack_
     from tvm_tirx.tirx.op import call_ffi_kernel
@@ -102,7 +107,7 @@ def launch(kernel: str, grid, block, args=(), *, stream=None, dynamic_smem_bytes
     except (TypeError, ValueError) as err:
         raise type(err)(f"Invalid launch for {kernel}. {err}") from None
     args = unpack_(args)
-    if isinstance(args, (str, bytes, _ir.Expr)) or not isinstance(args, Iterable):
+    if not isinstance(args, tuple | list | Array):
         raise TypeError(f"{kernel} expects an argument sequence. Use (arg,) for one argument.")
     operands = [_kernel_arg(kernel, i, arg) for i, arg in enumerate(args, 1)]
     return call_ffi_kernel(kernel, *operands, launch=config)

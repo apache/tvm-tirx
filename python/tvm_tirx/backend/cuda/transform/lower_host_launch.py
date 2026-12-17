@@ -115,18 +115,21 @@ def _launch_template():
         bx: T.int64,
         by: T.int64,
         bz: T.int64,
-        has_shared: T.bool,
         shared: T.int64,
         has_stream: T.bool,
         stream: T.handle,
     ):
         device = T.cuda.runtime("cudaGetDevice", out="int32")
         library = _get_library(init_ptr, key)
+        # A tensor-free entry can be the first CUDA call on this thread.
+        # Preserve any current context, including a non-primary one.
+        context = T.cuda.driver("cuCtxGetCurrent", out="handle")
+        if T.reinterpret(context, ty="uint64") == T.uint64(0):
+            T.cuda.runtime("cudaSetDevice", device)
         # The library is shared, but the CUfunction belongs to the current context.
         kernel = T.cuda.driver("cuLibraryGetKernel", library, name, out="handle")
         fn = T.cuda.driver("cuKernelGetFunction", kernel, out="handle")
-        if has_shared:
-            _set_shared_memory(fn, device, shared)
+        _set_shared_memory(fn, device, shared)
         config = _make_launch_config((gx, gy, gz), (bx, by, bz), shared, device, has_stream, stream)
         T.cuda.driver("cuLaunchKernelEx", config, fn, params, _null())
 

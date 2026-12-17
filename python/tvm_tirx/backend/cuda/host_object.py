@@ -28,47 +28,18 @@ from tvm_tirx import tirx
 from .host import _validate_cubin
 
 
-def _uses_direct_calls(mod, *, named_launches):
-    """Recognize checked calls and unresolved launches without claiming device imports."""
-    import tvm_ffi
+def _requires_cuda_host(mod):
+    """Only images and checked calls opt into native CUDA host compilation."""
+    from tvm_ffi import get_global_func
 
-    from tvm_tirx import ir
-
-    found = False
-
-    def visit(call):
-        nonlocal found
-        name = getattr(call.op, "name", None)
-        if name == "tirx.call_extern" and call.attrs and "cuda_check" in call.attrs:
-            found = True
-        if (
-            named_launches
-            and name == "tirx.call_ffi_kernel"
-            and getattr(call.attrs, "launch_fields", None)
-        ):
-            found = True
-
-    tvm_ffi.structural_walk(mod, (ir.Call, visit))
-    return found
+    return "cuda.cubin" in mod.attrs or get_global_func(
+        "tirx.backend.cuda.transform.HasCheckedCalls"
+    )(mod)
 
 
 def _lower_cuda_host(mod, devices, target, host):
-    """Return direct host IR, or None to retain ordinary device and packed calls."""
+    """Resolve image launches and lower checked calls before packed-call lowering."""
     from tvm_tirx.backend.cuda.transform import LowerCUDAHostLaunch
-
-    has_imports = bool(devices or mod.get_attr("external_mods"))
-    cubin = mod.attrs.get("cuda.cubin")
-    if "cuda.cubin" in mod.attrs:
-        if isinstance(cubin, Mapping):
-            for symbol, image in cubin.items():
-                _validate_cubin(image, symbol)
-        else:
-            _validate_cubin(cubin)
-        mod = mod.without_attr("cuda.cubin")
-    elif not _uses_direct_calls(
-        mod, named_launches=not has_imports and host.kind.name != "cuda_host"
-    ):
-        return None
 
     if target is None or target.kind.name != "cuda":
         raise ValueError("Expected a CUDA device target")
@@ -76,9 +47,18 @@ def _lower_cuda_host(mod, devices, target, host):
         raise ValueError("Direct CUDA host objects require a C or LLVM host backend")
     if not sys.platform.startswith("linux") or sys.maxsize <= 2**32:
         raise ValueError("Direct CUDA host objects require 64-bit Linux")
-    if has_imports:
+    if devices or mod.get_attr("external_mods"):
         raise ValueError("Expected only host functions with launches into the supplied cubin")
-    lowered = LowerCUDAHostLaunch(cubin)(mod)
+    if "cuda.cubin" not in mod.attrs:
+        return LowerCUDAHostLaunch()(mod)
+
+    cubin = mod.attrs["cuda.cubin"]
+    if isinstance(cubin, Mapping):
+        for symbol, image in cubin.items():
+            _validate_cubin(image, symbol)
+    else:
+        _validate_cubin(cubin)
+    lowered = LowerCUDAHostLaunch(cubin)(mod.without_attr("cuda.cubin"))
     # Kernel argument slots expose their storage type only after launch lowering.
     lowered = tirx.transform.BF16ComputeLegalize()(lowered)
     return tirx.transform.BF16StorageLegalize()(lowered)

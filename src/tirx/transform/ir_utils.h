@@ -45,6 +45,20 @@
 namespace tvm {
 namespace tirx {
 
+/*! \brief Distinguish configured kernel launches from legacy packed calls. */
+inline bool IsConfiguredKernelCall(const CallObj* call) {
+  const auto* attrs = call->attrs.as<CallFFIKernelAttr>();
+  return call->op.same_as(call_ffi_kernel_op()) && attrs && !attrs->launch_fields.empty();
+}
+
+/*!
+ * \brief Freshen a function and substitute its trailing parameters in the body.
+ *
+ * Actuals may be duplicated or discarded. Use side-effect-free expressions
+ * and parameters that do not occur in the remaining signature or attributes.
+ */
+Function BindTrailingParams(Function func, const ffi::Array<Expr>& actuals);
+
 /*!
  * \brief Get the type that is passed around TVM ffi::Function API.
  * \param t The original type.

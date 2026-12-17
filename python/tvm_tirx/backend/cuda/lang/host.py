@@ -16,6 +16,8 @@
 # under the License.
 """TVMScript builders for checked CUDA host calls with optional output parameters."""
 
+from __future__ import annotations
+
 
 def _checked_call(api, name, args):
     from tvm_tirx.tirx.op import call_extern

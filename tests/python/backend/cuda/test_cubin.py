@@ -78,9 +78,12 @@ def test_launch_tensor_diagnostics():
     with pytest.raises(ValueError, match=r"ping.*grid.*positive"):
         T.cuda.launch("ping", grid=0, block=1)
     tensor = T.Var("x", T.Tensor((8,), T.float32))
-    for arg in (tensor, 1):
+    for arg in (tensor, 1, {1, 2}, {1: 2}):
         with pytest.raises(TypeError, match="argument sequence"):
             T.cuda.launch("work", 1, 1, arg)
+    packed = T.Var("args", tvm_tirx.ir.TupleType([tensor.ty]))
+    with pytest.raises(TypeError, match=r"work argument 1.*tensor variable"):
+        T.cuda.launch("work", 1, 1, packed)
     with pytest.raises(TypeError, match=r"work argument 1.*region"):
         T.cuda.launch("work", 1, 1, (tensor[1:3],))
     for ty in (
@@ -115,6 +118,44 @@ def test_launch_operands():
         T.cuda.launch("run", (1, 2, 3, 4), 1, ())
 
 
+@pytest.mark.parametrize("host", ["c", "llvm"])
+def test_packed_launch_without_cubin(host):
+    """A launch config alone does not opt a packed call into direct CUDA lowering."""
+    if host == "llvm" and not tvm_tirx.runtime.enabled("llvm"):
+        pytest.skip("LLVM is unavailable")
+
+    @T.function
+    def packed():
+        T.call_ffi_kernel(
+            "test_packed_launch", 7, launch=T.cuda.LaunchConfig(grid=1, block=32), ty="void"
+        )
+
+    seen = []
+
+    @tvm_ffi.register_global_func("test_packed_launch")
+    def record(*args):
+        seen.append(args)
+        return 0
+
+    try:
+        target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100"}, host=host)
+        tvm_tirx.compile(packed, target=target)["packed"]()
+        assert seen == [(7, 1, 1, 1, 32, 1, 1)]
+    finally:
+        tvm_ffi.registry.remove_global_func("test_packed_launch")
+
+
+@pytest.mark.parametrize("target", [None, "llvm", "c"])
+def test_checked_calls_require_cuda(target):
+    @T.function
+    def checked():
+        T.cuda.runtime("cudaSetDevice", -1)
+        T.cuda.driver("cuInit", 0)
+
+    with pytest.raises(ValueError, match="CUDA device target"):
+        tvm_tirx.compile(checked, target=target)
+
+
 def test_cubin_diagnostics():
     for invalid in ("not valid", "x.", ".run", "a.b.run", "1x.run", "x.bad-name"):
         with pytest.raises(ValueError, match="CUDA kernel symbol"):
@@ -132,8 +173,6 @@ def test_cubin_diagnostics():
     header = bytearray(64)
     header[:7] = b"\x7fELF\x02\x01\x01"
     host = target.with_host("c")
-    with pytest.raises(ValueError, match=r"add_one requires a cubin.*cuda\.cubin"):
-        tvm_tirx.compile(wrapper, target=host)
     mod = tvm_tirx.IRModule.from_expr(wrapper)
     for invalid in (b"\x7fELF", bytes(header), "file.cubin"):
         with pytest.raises(ValueError, match="CUDA ELF cubin"):
@@ -238,6 +277,36 @@ def _lower_host(wrapper, images):
     assert "call_ffi_kernel" not in lowered.script()
     assert "cuda_check" not in lowered.script()
     return finalize_host()(lowered)
+
+
+def test_validate_block_before_launch_operands():
+    @T.function
+    def argument(n: T.int32, threads: T.int32):
+        T.cuda.launch("work", 1, threads, (T.ceildiv(n, threads),))
+
+    @T.function
+    def repeated(n: T.int32, threads: T.int32):
+        T.cuda.launch("work", T.ceildiv(n, threads), threads, (T.ceildiv(n, threads),))
+
+    # The repeated operand must not be hoisted above the guard by CSE.
+    for wrapper in (argument, repeated):
+        lowered = _lower_host(wrapper, b"image")
+        c = tvm_tirx.codegen.build_module(lowered, tvm_tirx.target.Target("c")).inspect_source()
+        assert c.index("block.x must be positive") < c.index("/ threads")
+
+
+def test_launch_remaps_dynamic_tensor():
+    """Flattening a 2D tensor can rebuild its definition during CSE."""
+    height = T.dynamic("height", "int32")
+    width = T.dynamic("width", "int32")
+
+    @T.function
+    def tile(x: T.Tensor((height, width), T.int32)):
+        T.cuda.launch(
+            "tile", (T.ceildiv(width, 16), T.ceildiv(height, 8)), (16, 8), (x, width, height)
+        )
+
+    _lower_host(tile, b"image")
 
 
 def test_launch_templates_keep_images_separate():
@@ -354,6 +423,24 @@ def test_cuda_host_call_builders():
 
     with pytest.raises(ValueError, match="CUDA output"):
         T.cuda.driver("cuDeviceGet", 0, out="float64")
+
+
+def test_checked_lowering_preserves_packed_calls():
+    from tvm_tirx.backend.cuda.transform import LowerCUDAHostLaunch
+
+    @T.function
+    def calls():
+        T.cuda.driver("cuInit", 0)
+        T.call_ffi_kernel("legacy", 7, launch_params=[], ty="void")
+        T.call_ffi_kernel("configured", 7, launch=T.cuda.LaunchConfig(grid=1, block=32), ty="void")
+
+    mod = tvm_tirx.IRModule.from_expr(calls.with_attr("target", tvm_tirx.target.Target("c")))
+    checked = LowerCUDAHostLaunch()(mod).script()
+    assert checked.count("call_ffi_kernel") == 2
+    assert "cuda_check" not in checked and "cuLaunchKernelEx" not in checked
+    direct = LowerCUDAHostLaunch(b"image")(mod).script()
+    assert direct.count("call_ffi_kernel") == 1
+    assert '"legacy"' in direct and "cuLaunchKernelEx" in direct
 
 
 def test_checked_cuda_calls():
@@ -490,6 +577,16 @@ def test_compile_cubin(host, cubin, tmp_path, monkeypatch):
     assert ex.jit() is ex.jit()
     library = tmp_path / "wrapper.so"
     ex.export_library(library)
+    # No tensor allocation or existing CUDA context in the fresh process.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, tvm_ffi; tvm_ffi.load_module(sys.argv[1])['other']()",
+            str(library),
+        ],
+        check=True,
+    )
     loaded = tvm_ffi.load_module(library, keep_module_alive=False)
     loaded["main"](y, x)
     dev.sync()

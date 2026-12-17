@@ -252,9 +252,8 @@ class BuiltinLower : public StmtExprMutator {
     if (call->op.same_as(call_ffi_kernel_op())) {
       // Only a CUDA launch with a qualified image name needs cubin resolution.
       // Never fall through to a global packed function with the same name.
-      const auto* attrs = call->attrs.as<CallFFIKernelAttr>();
       const auto* name = call->args.empty() ? nullptr : call->args[0].as<StringImmObj>();
-      if (attrs && !attrs->launch_fields.empty() && name) {
+      if (name && IsConfiguredKernelCall(call.get())) {
         std::string_view symbol(name->value.data(), name->value.size());
         TVM_FFI_CHECK(symbol.find('.') == std::string_view::npos, ValueError)
             << "Qualified CUDA kernel " << name->value << " requires a cuda.cubin module attribute";
