@@ -26,25 +26,6 @@ from pathlib import Path
 from tvm_tirx import tirx
 
 
-def build_cuda_host_object(mod, *, cubin: bytes, target) -> bytes:
-    """Compile host TIRx for the native 64-bit Linux CPU and embed one raw cubin.
-
-    Use a CUDA target with a C or LLVM host. The relocatable ELF exports TVM-FFI
-    entry points. Link it with TVM-FFI, the CUDA driver and cudart,
-    or load it with TVM-FFI ORC after making the CUDA libraries visible.
-    Each launch can specify grid, block, stream and dynamic shared memory.
-    Kernel operand types at each site must match the cubin entry's ABI.
-    """
-    from tvm_tirx import IRModule
-    from tvm_tirx.tirx._compile import _compile
-
-    if isinstance(mod, tirx.Function):
-        mod = IRModule.from_expr(mod)
-    if "cuda.cubin" in mod.attrs:
-        raise ValueError("Supply the cubin once, either on the module or as cubin=")
-    return _compile(mod.with_attr("cuda.cubin", cubin), target, "default", cuda_object=True)
-
-
 def _lower_cuda_host(mod, devices, target, host):
     """Consume the module image before packed calls are lowered."""
     from tvm_tirx.backend.cuda.transform import LowerCUDAHostLaunch
@@ -84,7 +65,7 @@ def _link_cuda_host(output, objects, **kwargs):
     cc.create_shared(output, [*objects, *libs], **kwargs)
 
 
-def _emit_cuda_host(mod, host_module, host, *, object_only):
+def _emit_cuda_host(mod, host_module, host):
     """Keep a relocatable object for both JIT and export_library."""
     import tvm_ffi.libinfo
 
@@ -142,8 +123,6 @@ def _emit_cuda_host(mod, host_module, host, *, object_only):
             cwd=work,
             check=True,
         )
-        if object_only:
-            return (work / "wrapper.o").read_bytes()
         names = [
             symbol.removeprefix("__tvm_ffi_")
             for func in mod.functions.values()

@@ -73,7 +73,6 @@ Functions
    :toctree: generated/
 
    build_cuda_host
-   build_cuda_host_object
    export_cuda_host
    jit_cuda_host
    register_backend
@@ -169,10 +168,8 @@ runtime. To save either artifact, use the usual export methods.
    ex.export_library("wrapper.so")
    ex.mod.write_to_file("wrapper.o")
 
-For callers that need the raw bytes directly, the existing
-``build_cuda_host_object(wrapper, cubin=image, target=target)`` helper
-shares the same pipeline. You can load the bytes through TVM-FFI ORC
-when the required libraries are already visible to the process.
+Use the exported object for native linking or load its bytes with TVM-FFI
+ORC when the CUDA libraries are already visible to the process.
 
 Checked CUDA calls
 ------------------
