@@ -26,6 +26,10 @@ from tvm_tirx.script.ir_builder.base import auto_emit_void_call as _auto_emit_vo
 from . import layout as layout
 from .axis import Axis as Axis
 from .backend_config import BackendConfig as BackendConfig
+from .lang.host import driver as driver
+from .lang.host import driver_call as driver_call
+from .lang.host import runtime as runtime
+from .lang.host import runtime_call as runtime_call
 from .launch import AccessPolicyWindow as AccessPolicyWindow
 from .launch import KernelAttributes as KernelAttributes
 from .launch import LaunchCompletionEvent as LaunchCompletionEvent
@@ -38,28 +42,6 @@ from .thread_scope import ThreadScope as ThreadScope
 from .tile.instructions import make_namespace as _make_tensor_namespace
 
 # pylint: disable=protected-access
-
-
-def _checked_call(api, name, args):
-    from tvm_tirx.tirx.op import call_extern
-
-    if not isinstance(name, str) or not name.isascii() or not name.isidentifier():
-        raise ValueError(f"Expected a CUDA C function name, got {name!r}")
-    return call_extern(name, *args, ty="int32", attrs={"cuda_check": api})
-
-
-def driver_call(name: str, *args):
-    """Call a CUresult API as a statement in a standalone host wrapper.
-
-    Use with T.evaluate. LowerCUDAHostLaunch checks the result and reports
-    errors through TVM-FFI. Use T.call_extern for APIs returning other types.
-    """
-    return _checked_call("driver", name, args)
-
-
-def runtime_call(name: str, *args):
-    """Call a cudaError_t API with the same checked statement contract as driver_call."""
-    return _checked_call("runtime", name, args)
 
 
 def launch(kernel: str, args, config: LaunchConfig):

@@ -36,6 +36,8 @@
 #include <unordered_map>
 #include <utility>
 
+#include "../../../tirx/transform/ir_utils.h"
+
 // The compiler also builds without a CUDA toolkit. When headers are available,
 // verify the fixed Linux LP64 ABI used by both emitters without linking CUDA.
 #if defined(__linux__) && defined(__LP64__) && __has_include(<cuda.h>)
@@ -83,8 +85,6 @@ TensorVar Stack(Stmts* stmts, const char* name, PrimType dtype, int count = 1) {
                    {StringImm("shape"), IntImm::Int32(count)}));
 }
 
-TensorLoad Load(TensorVar var) { return TensorLoad(var, {0}); }
-
 Stmt Fail() { return Evaluate(Call(PrimType::Void(), throw_last_error_op(), {})); }
 
 Call External(Type ty, const char* header, ffi::String name, const Args& args) {
@@ -122,29 +122,6 @@ void CheckedCall(Stmts* stmts, API api, ffi::String name, const Args& args,
 
 void Require(Stmts* stmts, PrimExpr condition, const char* message) {
   stmts->push_back(AssertStmt(condition, StringImm("ValueError"), {StringImm(message)}));
-}
-
-// Attribute values follow the CUDA driver ABI. Check against the SDK at build time.
-void SetSharedMemory(Stmts* stmts, Expr function, PrimExpr device, PrimExpr shared) {
-  Stmts body;
-  auto bytes = Stack(&body, "static_bytes", PrimType::Int(32));
-  auto limit = Stack(&body, "default_limit", PrimType::Int(32));
-  CheckedCall(&body, API::kDriver, "cuFuncGetAttribute",
-              {Handle(bytes.data()), IntImm::Int32(1), function});
-  CheckedCall(&body, API::kDriver, "cuDeviceGetAttribute",
-              {Handle(limit.data()), IntImm::Int32(8), device});
-  auto total = shared + prim::cast(Load(bytes), PrimType::Int(64));
-  Stmts opt;
-  auto maximum = Stack(&opt, "optin_limit", PrimType::Int(32));
-  CheckedCall(&opt, API::kDriver, "cuDeviceGetAttribute",
-              {Handle(maximum.data()), IntImm::Int32(97), device});
-  Require(&opt, total <= prim::cast(Load(maximum), PrimType::Int(64)),
-          "Requested shared memory exceeds the CUDA device limit");
-  // Concurrent launches on the same device must always set the same limit.
-  CheckedCall(&opt, API::kDriver, "cuFuncSetAttribute",
-              {function, IntImm::Int32(8), Load(maximum) - Load(bytes)});
-  body.push_back(If(total > prim::cast(Load(limit), PrimType::Int(64)), SeqStmt(opt)));
-  stmts->push_back(If(shared > 0, SeqStmt(body)));
 }
 
 PrimExpr Argument(Expr arg) {
@@ -185,32 +162,35 @@ PrimExpr Dimension(Stmts* stmts, const std::string& name, Expr expr, bool shared
   return value;
 }
 
-// Linux LP64 CUlaunchConfig. The first seven fields are 32-bit words,
-// followed by padding, stream, attributes and a zero attribute count.
-Expr LaunchConfig(Stmts* stmts, const ffi::Array<PrimExpr>& dims, Expr stream) {
-  auto config = Stack(stmts, "config", PrimType::UInt(64), 7);
-  auto words = View(stmts, "dimensions", PrimType::UInt(32), 8, Handle(config.data()));
-  for (int i = 0; i < 7; ++i) {
-    stmts->push_back(TensorStore(words, {i}, prim::cast(dims[i], PrimType::UInt(32))));
+// A fresh definition per launch lets each expansion own its local stack slots.
+// The template's two boolean formals select code at compile time. In particular,
+// a null explicit stream is different from an omitted stream.
+class LaunchInliner final : public StmtExprMutator {
+ public:
+  TVM_DEFINE_OBJECT_FUNCTOR_DEFAULT_CONSTRUCTOR(LaunchInliner, StmtExprMutator)
+
+  SeqStmt Instantiate(const Function& launch, const Args& actuals) {
+    Function fresh = tirx::RenewDef(launch);
+    TVM_FFI_ICHECK_EQ(fresh->params.size(), actuals.size());
+    for (size_t i = 0; i < actuals.size(); ++i) VarRemapSet(fresh->params[i], actuals[i]);
+    return Mutate(fresh->body).ValueOrUnchanged(fresh->body);
   }
-  stmts->push_back(TensorStore(config, {4}, Word(stream)));
-  for (int i : {5, 6}) stmts->push_back(TensorStore(config, {i}, IntImm(PrimType::UInt(64), 0)));
-  return Handle(config.data());
-}
 
-Expr GetLibrary(Stmts* stmts, GlobalVar init) {
-  Var slot("library_slot", PtrType::VoidPtrType());
-  stmts->push_back(
-      Bind(slot, Call(slot->ty, static_handle_op(), {StringImm("tirx_cuda_library")})));
-  Expr callback = Call(PtrType::VoidPtrType(), address_of_op(), {init});
-  auto status =
-      External(PrimType::Int(32), "tvm/ffi/c_api.h", "TVMFFIHandleInitOnce", {slot, callback});
-  stmts->push_back(If(status.as_or_throw<PrimExpr>() != 0, Fail()));
-  auto library = View(stmts, "library", PrimType::UInt(64), 1, slot);
-  return Handle(Load(library));
-}
+ private:
+  UnchangedOr<Stmt> Mutate_(const IfObj* op, InplaceMode mode) final {
+    if (auto* var = op->condition.as<VarObj>()) {
+      auto bound = VarRemapGet(ffi::AnyView(var));
+      if (const auto* flag = bound.as<IntImmObj>()) {
+        if (flag->value == 0 && !op->else_case) return SeqStmt(Stmts{});
+        auto branch = flag->value == 0 ? op->else_case.value() : op->then_case;
+        return Mutate(branch, mode).ValueOrUnchanged(branch);
+      }
+    }
+    return StmtExprMutator::Mutate_(op, mode);
+  }
+};
 
-Stmt LowerLaunch(const CallObj* call, GlobalVar init) {
+Stmt LowerLaunch(const CallObj* call, GlobalVar init, const Function& launch) {
   auto* attrs = call->attrs.as<CallFFIKernelAttr>();
   const auto& args = call->args;
   TVM_FFI_CHECK(attrs && attrs->num_kernel_args >= 0 && !args.empty() &&
@@ -228,42 +208,32 @@ Stmt LowerLaunch(const CallObj* call, GlobalVar init) {
   }
   Stmts stmts;
   Expr params = Parameters(&stmts, args, attrs->num_kernel_args);
-  ffi::Array<PrimExpr> dims;
+  // Match the TVMScript launch template's fixed signature after packing the
+  // kernel's variable-length argument list into its CUDA void** ABI.
+  Args actuals{Call(PtrType::VoidPtrType(), address_of_op(), {init}), args[0], params};
   for (std::string group : {"grid", "block"}) {
     for (char axis : {'x', 'y', 'z'}) {
       std::string key = group + "." + axis;
       TVM_FFI_CHECK(fields.count(key), ValueError) << "Missing CUDA launch dimension " << key;
-      dims.push_back(Dimension(&stmts, group + "_" + axis, fields.at(key)));
+      actuals.push_back(Dimension(&stmts, group + "_" + axis, fields.at(key)));
       fields.erase(key);
     }
   }
   bool dynamic = fields.count("dynamic_smem_bytes");
   PrimExpr shared = dynamic ? Dimension(&stmts, "shared", fields.at("dynamic_smem_bytes"), true)
                             : PrimExpr(IntImm::Int64(0));
-  dims.push_back(shared);
+  actuals.push_back(IntImm::Bool(dynamic));
+  actuals.push_back(shared);
   fields.erase("dynamic_smem_bytes");
-  auto device = Stack(&stmts, "device", PrimType::Int(32));
-  CheckedCall(&stmts, API::kRuntime, "cudaGetDevice", {Handle(device.data())});
-  Expr library = GetLibrary(&stmts, init);
-  auto kernel = Stack(&stmts, "kernel", PrimType::UInt(64));
-  CheckedCall(&stmts, API::kDriver, "cuLibraryGetKernel",
-              {Handle(kernel.data()), library, args[0]});
-  auto function = Stack(&stmts, "function", PrimType::UInt(64));
-  CheckedCall(&stmts, API::kDriver, "cuKernelGetFunction",
-              {Handle(function.data()), Handle(Load(kernel))});
-  Expr fn = Handle(Load(function));
-  if (dynamic) SetSharedMemory(&stmts, fn, Load(device), shared);
-  Expr stream = fields.count("stream")
-                    ? fields.at("stream")
-                    : Expr(External(PtrType::VoidPtrType(), "tvm/ffi/extra/c_env_api.h",
-                                    "TVMFFIEnvGetStream", {IntImm::Int32(kDLCUDA), Load(device)}));
+  bool has_stream = fields.count("stream");
+  actuals.push_back(IntImm::Bool(has_stream));
+  actuals.push_back(has_stream ? fields.at("stream") : ConstHandle(0));
   fields.erase("stream");
   if (!fields.empty()) {
     TVM_FFI_THROW(ValueError) << "Unsupported direct CUDA launch attributes: "
                               << fields.begin()->first;
   }
-  Expr config = LaunchConfig(&stmts, dims, stream);
-  CheckedCall(&stmts, API::kDriver, "cuLaunchKernelEx", {config, fn, params, ConstHandle(0)});
+  stmts.push_back(ffi::make_object<LaunchInliner>()->Instantiate(launch, actuals));
   return SeqStmt(stmts, call->loc);
 }
 
@@ -274,14 +244,18 @@ bool IsChecked(const CallObj* call) {
 
 class HostLowerer : public StmtExprMutator {
  public:
-  explicit HostLowerer(GlobalVar init) : init_(init) {}
+  HostLowerer(GlobalVar init, Function launch) : init_(init), launch_(launch) {}
 
   Function Apply(Function func) {
+    size_t before = launches;
     auto body = Mutate(func->body, InplaceMode::kDisallow).ValueOrUnchanged(func->body);
+    // Constant branches in a renewed template (e.g. throw_last_error)
+    // can still share statement identity between two expansions.
+    if (launches - before > 1) body = SeqStmt(tirx::MakeStmtUnique(body));
     func.CopyOnWrite()->body = body;
     return func;
   }
-  bool needs_image = false;
+  size_t launches = 0;
 
  private:
   UnchangedOr<Stmt> Mutate_(const EvaluateObj* stmt, InplaceMode mode) final {
@@ -292,8 +266,10 @@ class HostLowerer : public StmtExprMutator {
     // The outer statement is legal. Its operands still have to be expressions.
     (void)Mutate(call->args, mode);
     if (call->op.same_as(call_ffi_kernel_op())) {
-      needs_image = true;
-      return LowerLaunch(call, init_);
+      ++launches;
+      Stmt expanded = LowerLaunch(call, init_, launch_);
+      // Reuse the same checked-call lowering as for user code and the loader.
+      return Mutate(expanded, InplaceMode::kDisallow).ValueOrUnchanged(expanded);
     }
     auto api = call->attrs.as<DictAttrsObj>()->dict.at("cuda_check").cast<ffi::String>();
     TVM_FFI_CHECK(api == "runtime" || api == "driver", ValueError) << "Unknown CUDA API " << api;
@@ -329,14 +305,15 @@ class HostLowerer : public StmtExprMutator {
   }
 
   GlobalVar init_;
+  Function launch_;
 };
 
-Pass LowerCUDAHostLaunch(Function load, Function unload) {
-  auto transform = [load, unload](IRModule mod, tvm::transform::PassContext) {
+Pass LowerCUDAHostLaunch(Function load, Function unload, Function launch) {
+  auto transform = [load, unload, launch](IRModule mod, tvm::transform::PassContext) {
     UniqueNameSupply names(mod->functions.begin(), mod->functions.end(),
                            [](const auto& kv) { return kv.first->name_hint; });
     GlobalVar init(names->FreshName("__tirx_load_library"));
-    auto lower = ffi::make_object<HostLowerer>(init);
+    auto lower = ffi::make_object<HostLowerer>(init, launch);
     ffi::Optional<Target> target;
     auto funcs = mod->functions;
     auto* result = mod.CopyOnWrite();
@@ -345,7 +322,7 @@ Pass LowerCUDAHostLaunch(Function load, Function unload) {
       if (!target) target = f->GetAttr(tvm::attr::kTarget);
       result->Update(gv, lower->Apply(f));
     }
-    if (lower->needs_image) {
+    if (lower->launches) {
       TVM_FFI_CHECK(target.has_value(), ValueError) << "Expected a bound host target";
       auto attach = [&](Function f) {
         return WithAttrs(f, {{tvm::attr::kTarget.name, target.value()}});

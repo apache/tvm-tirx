@@ -129,20 +129,60 @@ def test_cubin_module_metadata():
     assert parsed.get_attr("cuda.cubin") == image
 
 
-@pytest.mark.skipif(not tvm_tirx.runtime.enabled("llvm"), reason="requires LLVM codegen")
-def test_same_lowered_host_ir_for_c_and_llvm():
+def _lower_standalone(wrapper, image=b"\x00\xfftest\x00"):
     from tvm_tirx.backend.cuda.transform import LowerCUDAHostLaunch
     from tvm_tirx.tirx._compile import _split_host_device_modules
 
-    mod = tvm_tirx.IRModule.from_expr(_wrapper())
+    mod = tvm_tirx.IRModule.from_expr(wrapper)
     target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_80"}, host="c")
     pipeline, finalize_host, _ = tvm_tirx.tirx.get_default_tir_pipeline(
         target, mod, target_to_bind=target
     )
     host, devices = _split_host_device_modules(pipeline(mod))
     assert not devices and "call_ffi_kernel" in host.script()
-    shared = finalize_host()(LowerCUDAHostLaunch(b"\x00\xfftest\x00")(host))
-    assert "call_ffi_kernel" not in shared.script()
+    lowered = LowerCUDAHostLaunch(image)(host)
+    assert tvm_tirx.tirx.analysis.check_well_formed(lowered)
+    assert "call_ffi_kernel" not in lowered.script()
+    assert "cuda_check" not in lowered.script()
+    return finalize_host()(lowered)
+
+
+def test_launch_templates_keep_images_separate():
+    """Reusing a template must not share the actual cubin across modules."""
+    wrapper = _wrapper()
+    images = [b"\x00first\xff", b"\x00other\xfe"]
+    modules = [_lower_standalone(wrapper, image) for image in images]
+    for mod, image in zip(modules, images, strict=True):
+        constants = []
+        tvm_ffi.structural_walk(mod, (tvm_tirx.ir.GenericConst, constants.append))
+        assert [const.value for const in constants] == [image]
+
+
+def test_specialize_launch_sites():
+    @T.function
+    def sites(stream: T.handle, shared: T.int64):
+        # An explicit null stream selects the CUDA default even under use_raw_stream.
+        null = T.reinterpret(T.uint64(0), ty="handle")
+        T.cuda.launch("ping", (), T.cuda.LaunchConfig(grid=1, block=1, stream=null))
+        T.cuda.launch(
+            "other",
+            (T.int32(7),),
+            T.cuda.LaunchConfig(grid=2, block=32, stream=stream, dynamic_smem_bytes=shared),
+        )
+
+    lowered = _lower_standalone(sites)
+    c = tvm_tirx.codegen.build_module(lowered, tvm_tirx.target.Target("c")).inspect_source()
+    assert c.count("static void* __tvm_static_handle") == 1
+    assert c.count("cuLibraryLoadData(") == 1
+    assert c.count("cuLaunchKernelEx(") == 2
+    assert c.count("cuFuncGetAttribute(") == 1
+    assert c.count("cuFuncSetAttribute(") == 1
+    assert "TVMFFIEnvGetStream" not in c
+
+
+@pytest.mark.skipif(not tvm_tirx.runtime.enabled("llvm"), reason="requires LLVM codegen")
+def test_same_lowered_host_ir_for_c_and_llvm():
+    shared = _lower_standalone(_wrapper())
 
     # Feed the very same IRModule to both ordinary code generators.
     c = tvm_tirx.codegen.build_module(shared, tvm_tirx.target.Target("c")).inspect_source()
@@ -154,7 +194,8 @@ def test_same_lowered_host_ir_for_c_and_llvm():
     assert "static int32_t __tirx_load_library(" in c
     assert "__attribute__((destructor))" in c
     assert "@llvm.global_dtors" in llvm
-    assert "cuda_check" not in shared.script()
+    assert "cuFuncGetAttribute" not in shared.script()
+    assert "cuFuncSetAttribute" not in shared.script()
     assert "cuLibraryLoadData" in shared.script() and "cuLibraryUnload" in shared.script()
     for symbol in (
         "cuLibraryLoadData",
@@ -176,6 +217,30 @@ def test_same_lowered_host_ir_for_c_and_llvm():
         "TVMFFIEnvModLookupFromImports",
     ):
         assert old not in c and old not in llvm
+
+
+def test_cuda_host_call_builders():
+    """A builder emits a single checked statement, even when its output is reused."""
+    from tvm_tirx.backend.cuda.transform import LowerCUDAHostLaunch
+
+    @T.function
+    def calls():
+        T.cuda.driver("cuInit", 0)
+        device = T.cuda.runtime("cudaGetDevice", out="int32")
+        T.cuda.runtime("cudaSetDevice", device)
+        ctx = T.cuda.driver("cuDevicePrimaryCtxRetain", device, out="handle")
+        T.cuda.driver("cuCtxSetCurrent", ctx)
+        T.cuda.driver("cuDevicePrimaryCtxRelease", device)
+
+    lowered = LowerCUDAHostLaunch(b"")(tvm_tirx.IRModule.from_expr(calls))
+    assert tvm_tirx.tirx.analysis.check_well_formed(lowered)
+    text = lowered.script()
+    assert text.count('"cudaGetDevice"') == text.count('"cuDevicePrimaryCtxRetain"') == 1
+    assert text.count("TVMFFIErrorSetRaisedFromCStrParts") == 6
+    assert "cuda_check" not in text and "cuLibraryLoadData" not in text
+
+    with pytest.raises(ValueError, match="CUDA output"):
+        T.cuda.driver("cuDeviceGet", 0, out="float64")
 
 
 def test_checked_cuda_calls():
@@ -215,13 +280,35 @@ def cubin():
 
     pytest.importorskip("cuda.bindings.nvrtc")
     return compile_source(
-        'extern "C" __global__ void add_one(const float* x, float* y, int n) {'
-        "  int i = blockIdx.x * blockDim.x + threadIdx.x;"
-        "  if (i < n) y[i] = x[i] + 1;"
-        "}"
-        'extern "C" __global__ void ping() {}'
-        'extern "C" __global__ void write_bits(unsigned short* out, unsigned short x, '
-        "                                   unsigned short y) { out[0] = x; out[1] = y; }",
+        """
+        extern "C" __global__ void add_one(const float* x, float* y, int n) {
+          int i = blockIdx.x * blockDim.x + threadIdx.x;
+          if (i < n) y[i] = x[i] + 1;
+        }
+
+        extern "C" __global__ void write_bits(unsigned short* out, unsigned short x,
+                                              unsigned short y) {
+          out[0] = x;
+          out[1] = y;
+        }
+
+        extern "C" __global__ void ping() {}
+
+        extern "C" __global__ void mixed(double* out, signed char a, unsigned short b,
+                                         int c, unsigned long long d, float e, double f) {
+          extern __shared__ volatile double scratch[];
+          if (blockIdx.x || blockIdx.y || blockIdx.z || threadIdx.x || threadIdx.y || threadIdx.z)
+            return;
+          scratch[7] = a + b + c + (double)d + e + f;
+          out[0] = scratch[7];
+          out[1] = gridDim.x;
+          out[2] = gridDim.y;
+          out[3] = gridDim.z;
+          out[4] = blockDim.x;
+          out[5] = blockDim.y;
+          out[6] = blockDim.z;
+        }
+        """,
         {"cuda": {"compiler": "nvrtc", "target_format": "cubin"}},
         target=tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}),
     ).binary
@@ -410,6 +497,48 @@ def test_standalone_raw_cubin(host_kind, cubin, tmp_path, monkeypatch):
 @pytest.mark.gpu
 @pytest.mark.skipif(sys.platform != "linux" or not env.has_cuda(), reason="requires Linux and CUDA")
 @pytest.mark.parametrize("host", ["c", "llvm"])
+def test_standalone_mixed_launch_sites(host, cubin):
+    @T.function
+    def mixed_args(
+        out: T.Tensor((7,), T.float64), value: T.int32, stream: T.handle, shared: T.int32
+    ):
+        T.cuda.launch("ping", (), T.cuda.LaunchConfig(grid=1, block=1))
+        T.cuda.launch(
+            "mixed",
+            (
+                out.data,
+                T.int8(-7),
+                T.uint16(65533),
+                value,
+                T.uint64(4294967297),
+                T.float32(1.25),
+                T.float64(0.125),
+            ),
+            T.cuda.LaunchConfig(
+                grid=(2, 3, 4), block=(5, 6, 2), stream=stream, dynamic_smem_bytes=shared
+            ),
+        )
+
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
+    obj = build_cuda_host_object(mixed_args, target=target, cubin=cubin)
+    assert obj.count(cubin) == 1
+    run = _load_object(obj)["mixed_args"]
+    dev = tvm_tirx.cuda(0)
+    out = tvm_tirx.runtime.empty((7,), "float64", dev)
+    stream = dev.create_raw_stream()
+    try:
+        with tvm_ffi.use_raw_stream(dev, stream):
+            run(out, -42, ctypes.c_void_p(stream), 64)
+            dev.sync(stream)
+        expected = -7 + 65533 - 42 + 4294967297 + 1.25 + 0.125
+        np.testing.assert_array_equal(out.numpy(), [expected, 2, 3, 4, 5, 6, 2])
+    finally:
+        dev.free_raw_stream(stream)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(sys.platform != "linux" or not env.has_cuda(), reason="requires Linux and CUDA")
+@pytest.mark.parametrize("host", ["c", "llvm"])
 def test_standalone_16bit_scalar_arguments(host, cubin):
     @T.function
     def scalar_bits(out: T.Tensor((2,), T.uint16), value: T.float32):
@@ -484,10 +613,8 @@ def test_checked_cuda_call_recovery(host, cubin):
         if mode == 0:
             T.evaluate(T.cuda.runtime_call("cudaSetDevice", ordinal))
         else:
-            device = T.stack_alloca("shape", 1)
-            T.evaluate(
-                T.cuda.driver_call("cuDeviceGet", T.reinterpret(device, ty="handle"), ordinal)
-            )
+            device = T.cuda.driver("cuDeviceGet", ordinal, out="int32")
+            T.cuda.runtime("cudaSetDevice", device)
         T.cuda.launch("add_one", (x.data, y.data, 1), T.cuda.LaunchConfig(grid=1, block=1))
 
     target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)

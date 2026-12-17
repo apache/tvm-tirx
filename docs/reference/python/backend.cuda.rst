@@ -141,17 +141,34 @@ imports. Ordinary host/device programs without this attribute continue
 to compile their device regions as usual.
 
 On native 64-bit Linux, use a host-only wrapper and one cubin containing one
-or more kernels. Match the order and types of pointers and scalar arguments
-to each kernel's signature. The GPU must support the image. Each launch can
-set its own grid, block, stream and dynamic shared memory. An omitted stream
-defaults to the current TVM-FFI stream for the device.
+or more kernels. The GPU must support the image. Pass arguments in kernel
+ABI order, using the exact widths declared by the kernel. The wrapper
+supports an empty argument tuple, device pointers, signed and unsigned
+8-, 16-, 32- and 64-bit integers, FP16, BF16, FP32 and FP64.
 
-Both ``host="llvm"`` and ``host="c"`` use the same lowering. The generated
-wrapper selects the device, resolves each kernel in the current context,
-prepares the arguments and calls ``cuLaunchKernelEx``. Both backends emit
-the cubin as read-only bytes in the host object. All launch sites in a
-module share one lazily initialized CUDA library. A failed initialization
-can be retried. The module destructor releases the library on unload.
+Each launch can set a three-dimensional grid and block, a stream and a
+dynamic shared memory size in bytes. Omitting the stream uses the current
+TVM-FFI stream for the device. Passing a null stream explicitly selects
+the CUDA default stream. When static and dynamic shared memory together
+exceed the default limit, the wrapper checks the device's opt-in limit
+and configures the function before launching it.
+
+Both ``host="llvm"`` and ``host="c"`` use the same lowering. At each
+``T.cuda.launch`` site, the C++ pass packs the variable-length argument
+list into a CUDA ``void**`` array, checks launch dimensions and instantiates
+a TVMScript function with fresh local variables. The template resolves the
+kernel in the current context, selects the stream, configures shared memory,
+fills in ``CUlaunchConfig`` and calls ``cuLaunchKernelEx``. The pass expands
+the template's checked CUDA calls just like those in user code.
+
+The compiler caches the launch template and unload callback in the
+current process. A fresh TVMScript builder frame constructs the loader
+for each image, so the cache never retains the supplied cubin.
+
+Both backends emit the cubin as read-only bytes in the host object.
+All launch sites in a module share one lazily initialized CUDA library.
+A failed initialization can be retried. The module destructor releases
+the library on unload.
 Keep the module alive until all work launched from it has finished.
 
 Both paths use a native compiler driver for the final relocatable link.
@@ -177,14 +194,23 @@ when the required libraries are already visible to the process.
 Checked CUDA calls
 ------------------
 
-In a standalone wrapper, use ``T.cuda.driver_call`` for functions returning
-``CUresult`` and ``T.cuda.runtime_call`` for functions returning ``cudaError_t``.
-For example, these statements select the device and initialize the driver.
+In a standalone host function, use ``T.cuda.driver`` for CUDA Driver APIs
+returning ``CUresult`` and ``T.cuda.runtime`` for CUDA Runtime APIs returning
+``cudaError_t``. Both builders emit a checked statement. If the first
+argument is an output pointer to a 32-bit integer or an opaque handle,
+use ``out="int32"`` or ``out="handle"`` and supply the remaining arguments.
+The builder allocates a host stack slot and returns a read of that slot.
 
 .. code-block:: python
 
-   T.evaluate(T.cuda.driver_call("cuInit", 0))
-   T.evaluate(T.cuda.runtime_call("cudaSetDevice", 0))
+   T.cuda.driver("cuInit", 0)
+   device = T.cuda.runtime("cudaGetDevice", out="int32")
+   T.cuda.runtime("cudaSetDevice", device)
+   context = T.cuda.driver("cuCtxGetCurrent", out="handle")
+
+For other signatures, pass every argument explicitly, including any output
+pointers. The lower-level forms ``T.evaluate(T.cuda.driver_call(...))``
+and ``T.evaluate(T.cuda.runtime_call(...))`` remain available.
 
 ``LowerCUDAHostLaunch(cubin)`` expands each checked statement into one
 external C call and a branch on its status. Failure raises a TVM-FFI error
