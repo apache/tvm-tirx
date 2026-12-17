@@ -16,13 +16,12 @@
 # under the License.
 """TVMScript for standalone CUDA launches and module-owned library callbacks."""
 
+from collections.abc import Mapping
 from functools import cache
 
 from tvm_ffi import DLDeviceType, get_global_func
 
-from tvm_tirx import ir
 from tvm_tirx.script import tirx as T
-from tvm_tirx.script.ir_builder import IRBuilder
 
 from ..lang.host import as_handle, host_array
 
@@ -32,20 +31,19 @@ _STATIC_SMEM = 1
 _MAX_DYNAMIC_SMEM = 8
 _DEFAULT_SMEM_LIMIT = 8
 _OPTIN_SMEM_LIMIT = 97
-_LIBRARY_SLOT = "tirx_cuda_library"
 
 
 def _null():
     return as_handle(T.uint64(0))
 
 
-def _library_slot():
-    slot = T.Call("tirx.static_handle", [_LIBRARY_SLOT], ty=T.Ptr(T.void))
+def _library_slot(key):
+    slot = T.Call("tirx.static_handle", [key], ty=T.Ptr(T.void))
     return T.bind_(slot, name="storage")
 
 
-def _get_library(init_ptr):
-    storage = _library_slot()
+def _get_library(init_ptr, key):
+    storage = _library_slot(key)
     rc = T.call_extern(
         "TVMFFIHandleInitOnce", storage, init_ptr, attrs={"c_header": "tvm/ffi/c_api.h"}, ty="int32"
     )
@@ -108,6 +106,7 @@ def _launch_template():
     @T.function(private=True)
     def launch(
         init_ptr: T.handle,
+        key: T.handle,
         name: T.handle,
         params: T.handle,
         gx: T.int64,
@@ -122,7 +121,7 @@ def _launch_template():
         stream: T.handle,
     ):
         device = T.cuda.runtime("cudaGetDevice", out="int32")
-        library = _get_library(init_ptr)
+        library = _get_library(init_ptr, key)
         # The library is shared, but the CUfunction belongs to the current context.
         kernel = T.cuda.driver("cuLibraryGetKernel", library, name, out="handle")
         fn = T.cuda.driver("cuKernelGetFunction", kernel, out="handle")
@@ -134,27 +133,21 @@ def _launch_template():
     return launch
 
 
-def _load_library(image):
-    # Bind the actual image in a fresh builder frame. No parser or cache owns the bytes.
-    with IRBuilder() as builder, T.function_(private=True):
-        T.func_name_("load_library")
-        out = T.arg_("out", T.Ptr(T.Ptr(T.void)))
-        T.func_ret_type_(T.int32)
+@cache
+def _library_callbacks():
+    """Bind image bytes and the private library key only during lowering."""
+
+    @T.function(private=True)
+    def load_library(out: T.Ptr(T.Ptr(T.void)), image: T.handle) -> T.int32:
         null = _null()
         T.cuda.driver("cuLibraryLoadData", as_handle(out), image, null, null, 0, null, null, 0)
-        T.return_(0)
-    load = builder.get()
-    T.check_well_formed_(load)
-    return load
+        return 0
 
-
-@cache
-def _unload_template():
-    with IRBuilder() as builder, T.function_(private=True):
-        T.func_name_("unload_library")
+    @T.function(private=True)
+    def unload_library(key: T.handle):
         T.func_attr({"tirx.is_global_dtor": True})
-        library = host_array("uint64", 1, data=_library_slot(), name="library")
-        with T.if_(library[0] != T.uint64(0)), T.then_():
+        library = host_array("uint64", 1, data=_library_slot(key), name="library")
+        if library[0] != T.uint64(0):
             # Destructors have no caller to receive a TVM-FFI exception.
             T.evaluate(
                 T.call_extern(
@@ -165,20 +158,26 @@ def _unload_template():
                 )
             )
 
-    unload = builder.get()
-    T.check_well_formed_(unload)
-    return unload
+    return load_library, unload_library
 
 
-def LowerCUDAHostLaunch(cubin: bytes | None = None):
+def LowerCUDAHostLaunch(cubin: bytes | Mapping[str, bytes] | None = None):
     """Lower checked CUDA calls and named launches into standalone host IR.
 
     Run after packed entry generation and before LowerTVMBuiltin. Omit the
-    image for checked calls alone. Named launches require a cubin and share
-    one lazily initialized library across the module.
+    cubin for checked calls alone. Pass raw bytes or a symbol-to-bytes map
+    for launches. Each referenced image owns one lazily initialized library
+    shared across the module's host entry points.
     """
     lower = get_global_func("tirx.backend.cuda.transform.LowerCUDAHostLaunch")
     if cubin is None:
-        return lower(None, None, None)
-    image = ir.GenericConst(ir.PtrType(ir.PrimType("void")), cubin)
-    return lower(_load_library(image), _unload_template(), _launch_template())
+        return lower({}, None, None, None)
+    if isinstance(cubin, Mapping):
+        if not cubin:
+            raise ValueError("cuda.cubin requires at least one image")
+        for symbol in cubin:
+            if not (isinstance(symbol, str) and symbol.isascii() and symbol.isidentifier()):
+                raise ValueError(f"Expected a C identifier for the cubin symbol, got {symbol!r}")
+    else:
+        cubin = {"": cubin}
+    return lower(cubin, *_library_callbacks(), _launch_template())

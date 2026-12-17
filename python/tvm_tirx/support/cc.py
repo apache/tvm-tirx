@@ -17,6 +17,7 @@
 """Util to invoke C/C++ compilers in the system."""
 
 import os
+import shlex
 import shutil
 import subprocess
 
@@ -223,6 +224,13 @@ def get_global_symbol_section_map(path, *, nm=None) -> dict[str, str]:
     return symbol_section_map
 
 
+def _compiler_command(compiler):
+    """Allow flags in CC/CXX while preserving literal paths containing spaces."""
+    if not _is_linux_like() or not isinstance(compiler, str) or os.path.isfile(compiler):
+        return [compiler]
+    return shlex.split(compiler) or [compiler]
+
+
 def get_target_by_dump_machine(compiler):
     """Functor of get_target_triple that can get the target triple using compiler.
 
@@ -240,7 +248,7 @@ def get_target_by_dump_machine(compiler):
     def get_target_triple():
         """Get target triple according to dumpmachine option of compiler."""
         if compiler:
-            cmd = [compiler, "-dumpmachine"]
+            cmd = [*_compiler_command(compiler), "-dumpmachine"]
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             (out, _) = proc.communicate()
             if proc.returncode != 0:
@@ -337,8 +345,8 @@ def cross_compiler(
 def _linux_compile(
     output, objects, options, compile_cmd, cwd=None, ccache_env=None, compile_shared=False
 ):
-    cmd = [compile_cmd]
-    if compile_cmd != "nvcc":
+    cmd = _compiler_command(compile_cmd)
+    if cmd[0] != "nvcc":
         if compile_shared or output.endswith(".so") or output.endswith(".dylib"):
             cmd += ["-shared", "-fPIC"]
             if sys.platform == "darwin":

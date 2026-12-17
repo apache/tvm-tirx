@@ -17,13 +17,15 @@
 """Lower explicit host launches into a relocatable Linux host object."""
 
 import os
-import shlex
 import subprocess
 import sys
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 
 from tvm_tirx import tirx
+
+from .host import _validate_cubin
 
 
 def _uses_direct_calls(mod, *, named_launches):
@@ -55,15 +57,14 @@ def _lower_cuda_host(mod, devices, target, host):
     from tvm_tirx.backend.cuda.transform import LowerCUDAHostLaunch
 
     has_imports = bool(devices or mod.get_attr("external_mods"))
-    image = mod.attrs.get("cuda.cubin")
+    cubin = mod.attrs.get("cuda.cubin")
     if "cuda.cubin" in mod.attrs:
-        if not (
-            isinstance(image, bytes)
-            and len(image) >= 64
-            and image.startswith(b"\x7fELF\x02\x01\x01")
-            and int.from_bytes(image[18:20], "little") == 190
-        ):
-            raise ValueError("Expected a 64-bit little-endian CUDA ELF cubin")
+        if isinstance(cubin, Mapping):
+            for symbol, image in cubin.items():
+                _validate_cubin(image, symbol)
+        else:
+            _validate_cubin(cubin)
+        mod = mod.without_attr("cuda.cubin")
     elif not _uses_direct_calls(
         mod, named_launches=not has_imports and host.kind.name != "cuda_host"
     ):
@@ -77,9 +78,7 @@ def _lower_cuda_host(mod, devices, target, host):
         raise ValueError("Direct CUDA host objects require 64-bit Linux")
     if has_imports:
         raise ValueError("Expected only host functions with launches into the supplied cubin")
-    if image is not None:
-        mod = mod.without_attr("cuda.cubin")
-    lowered = LowerCUDAHostLaunch(image)(mod)
+    lowered = LowerCUDAHostLaunch(cubin)(mod)
     # Kernel argument slots expose their storage type only after launch lowering.
     lowered = tirx.transform.BF16ComputeLegalize()(lowered)
     return tirx.transform.BF16StorageLegalize()(lowered)
@@ -103,9 +102,10 @@ def _emit_cuda_host(mod, host_module, host):
     import tvm_ffi.libinfo
 
     from tvm_tirx import codegen, libinfo
+    from tvm_tirx.support.cc import _compiler_command
     from tvm_tirx.support.nvcc import find_cuda_path
 
-    cc = shlex.split(os.environ.get("CC") or "cc")
+    cc = _compiler_command(os.environ.get("CC") or "cc")
     with tempfile.TemporaryDirectory() as scratch:
         work = Path(scratch)
         if host.kind.name == "c":
@@ -156,10 +156,14 @@ def _emit_cuda_host(mod, host_module, host):
             cwd=work,
             check=True,
         )
-        names = [
-            symbol.removeprefix("__tvm_ffi_")
-            for func in mod.functions.values()
-            if (symbol := func.attrs.get("global_symbol"))
-        ]
-        obj = codegen.load_static_library(str(work / "wrapper.o"), names)
+        names = set()
+        for func in mod.functions.values():
+            symbol = func.attrs.get("global_symbol")
+            if not symbol or func.attrs.get("declaration"):
+                continue
+            names.add(symbol.removeprefix("__tvm_ffi_"))
+            # Both native backends emit an alias for the packed entry point.
+            if func.attrs.get("tirx.is_entry_func"):
+                names.add("main")
+        obj = codegen.load_static_library(str(work / "wrapper.o"), sorted(names))
     return codegen.Executable(obj, fcompile=_link_cuda_host, keep_module_alive=False)

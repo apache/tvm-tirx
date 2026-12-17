@@ -66,33 +66,42 @@ def _kernel_arg(kernel, index, arg):
     return arg
 
 
-def launch(kernel: str, args=(), config: LaunchConfig | None = None, **fields):
+def launch(kernel: str, grid, block, args=(), *, stream=None, dynamic_smem_bytes=None, **options):
     """Launch a named CUDA kernel from host TVMScript.
 
-    Supply ``grid``, ``block`` and other launch fields as keywords, or pass a
-    reusable ``LaunchConfig``. Arguments follow the kernel ABI. Compact global
-    tensors with zero origin pass their data pointers. Scalar widths are preserved.
-    To launch a precompiled kernel, set the IRModule attribute ``cuda.cubin``
-    and use :func:`tvm_tirx.compile`.
+    Each of ``grid`` and ``block`` accepts an integer expression or a tuple of
+    one to three expressions in x, y, z order. Missing dimensions default to 1.
+    Pass arguments in kernel ABI order. Compact global tensors with zero
+    origin pass their data pointers. Scalar widths are preserved. For example,
+    ``T.cuda.launch("add_one", T.ceildiv(n, threads), threads, (x, y, n))``.
 
-    .. code-block:: python
-
-        T.cuda.launch("add_one", (x, y, n), grid=T.ceildiv(n, 256), block=256)
-        T.cuda.launch("ping", grid=1, block=1, stream=T.cuda.default_stream())
+    Pass additional launch fields by keyword. Direct cubin launches support
+    ``stream`` and ``dynamic_smem_bytes``. Set ``cuda.cubin`` on
+    the IRModule to raw bytes or a map from symbols to bytes. Use ``"symbol.kernel"``
+    to select an image. With one image the kernel name alone is sufficient.
     """
     from collections.abc import Iterable
 
+    from tvm_tirx.script.ir_builder.stmt import unpack_
     from tvm_tirx.tirx.op import call_ffi_kernel
 
-    if not isinstance(kernel, str) or not kernel.isascii() or not kernel.isidentifier():
-        raise ValueError(f"Expected a CUDA kernel symbol spelled as a C identifier, got {kernel!r}")
-    if config is None:
-        try:
-            config = LaunchConfig(**fields)
-        except (TypeError, ValueError) as err:
-            raise type(err)(f"Invalid launch for {kernel}. {err}") from None
-    elif fields:
-        raise TypeError(f"{kernel} cannot mix a LaunchConfig with launch fields {tuple(fields)}")
+    if not (
+        isinstance(kernel, str)
+        and kernel.isascii()
+        and all(part.isidentifier() for part in kernel.split(".", 1))
+    ):
+        raise ValueError(f"Expected CUDA kernel symbol 'kernel' or 'cubin.kernel', got {kernel!r}")
+    try:
+        config = LaunchConfig(
+            grid=unpack_(grid),
+            block=unpack_(block),
+            stream=stream,
+            dynamic_smem_bytes=dynamic_smem_bytes,
+            **options,
+        )
+    except (TypeError, ValueError) as err:
+        raise type(err)(f"Invalid launch for {kernel}. {err}") from None
+    args = unpack_(args)
     if isinstance(args, (str, bytes, _ir.Expr)) or not isinstance(args, Iterable):
         raise TypeError(f"{kernel} expects an argument sequence. Use (arg,) for one argument.")
     operands = [_kernel_arg(kernel, i, arg) for i, arg in enumerate(args, 1)]
