@@ -171,8 +171,8 @@ def compile(  # pylint: disable=redefined-builtin
     Parameters
     ----------
     mod : Union[Function, IRModule]
-        The input to be compiled. A CUDA host module can attach a precompiled
-        kernel image as raw bytes in its ``cuda.cubin`` module attribute.
+        The input to be compiled. A CUDA host module can set ``cuda.cubin``
+        to raw cubin bytes or a mapping from image symbols to cubin bytes.
     target : Optional[Union[str, Target]]
         The target for compilation, including backend configuration defaults.
     pipeline : Union[None, str, tvm_tirx.ir.transform.Pass]

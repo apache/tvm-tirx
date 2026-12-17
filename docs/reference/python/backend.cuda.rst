@@ -139,18 +139,46 @@ image cannot also contain generated device kernels or external module
 imports. Ordinary host/device programs without this attribute continue
 to compile their device regions as usual.
 
-On native 64-bit Linux, use a host-only wrapper and one cubin containing one
-or more kernels. Match the order and types of pointers and scalar arguments
-to each kernel's signature. The GPU must support the image. Each launch can
+To use multiple cubins, give each image a local symbol in ``cuda.cubin``.
+For example, suppose two independently compiled images both export
+``run(int* x)``. One adds one to each element and the other doubles it.
+The following host function computes ``(x + 1) * 2`` in place.
+
+.. code-block:: python
+
+   images = {"inc": Path("inc.cubin").read_bytes(), "scale": Path("scale.cubin").read_bytes()}
+   config = T.cuda.LaunchConfig(grid=1, block=32)
+
+   @I.ir_module
+   class Pipeline:
+       I.module_attrs({"cuda.cubin": images})
+
+       @T.function
+       def main(x: T.Tensor((32,), T.int32)):
+           T.cuda.launch("inc.run", (x.data,), config)
+           T.cuda.launch("scale.run", (x.data,), config)
+
+   ex = tvm_tirx.compile(Pipeline, target="cuda")
+
+Both components of ``"inc.run"`` are ASCII C identifiers. Lowering resolves
+``inc`` at compile time and looks up ``run`` in that library at execution time.
+With one image you can omit the prefix. With multiple images every launch
+must specify one, even when the kernel names differ. Unknown image symbols
+are compile errors. CUDA checks the actual kernel name on first use.
+
+On native 64-bit Linux, use a host-only wrapper. Match the order and types of
+pointers and scalar arguments to each kernel's signature. The GPU must
+support each image that executes. Each launch can
 set its own grid, block, stream and dynamic shared memory. An omitted stream
 defaults to the current TVM-FFI stream for the device.
 
 Both ``host="llvm"`` and ``host="c"`` use the same lowering. The generated
 wrapper selects the device, resolves each kernel in the current context,
 prepares the arguments and calls ``cuLaunchKernelEx``. Both backends emit
-the cubin as read-only bytes in the host object. All launch sites in a
-module share one lazily initialized CUDA library. A failed initialization
-can be retried. The module destructor releases the library on unload.
+each referenced image once as read-only bytes in the host object. All entry
+points share one lazily initialized CUDA library per image symbol. An unused
+image is omitted. A failed initialization can be retried independently.
+Module destructors release the initialized libraries on unload.
 Keep the module alive until all work launched from it has finished.
 
 Both paths use a native compiler driver for the final relocatable link.

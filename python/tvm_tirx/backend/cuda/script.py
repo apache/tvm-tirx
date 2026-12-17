@@ -65,13 +65,18 @@ def runtime_call(name: str, *args):
 def launch(kernel: str, args, config: LaunchConfig):
     """Launch a named CUDA kernel from host TVMScript on the configured grid.
 
-    Pass device pointers and scalars in kernel ABI order. To launch a precompiled
-    kernel, set the IRModule attribute ``cuda.cubin`` and use :func:`tvm_tirx.compile`.
+    Pass device pointers and scalars in kernel ABI order. Set ``cuda.cubin`` on
+    the IRModule to raw bytes or a map from symbols to bytes. Use ``"symbol.kernel"``
+    to select an image. With one image the kernel name alone is sufficient.
     """
     from tvm_tirx.tirx.op import call_ffi_kernel
 
-    if not isinstance(kernel, str) or not kernel.isascii() or not kernel.isidentifier():
-        raise ValueError(f"Expected a CUDA kernel symbol spelled as a C identifier, got {kernel!r}")
+    if not (
+        isinstance(kernel, str)
+        and kernel.isascii()
+        and all(part.isidentifier() for part in kernel.split(".", 1))
+    ):
+        raise ValueError(f"Expected CUDA kernel symbol 'kernel' or 'cubin.kernel', got {kernel!r}")
     return call_ffi_kernel(kernel, *args, launch=config)
 
 

@@ -24,6 +24,17 @@ from tvm_ffi import Module, load_module
 from tvm_tirx.backend.config import parse_backend_config
 
 
+def _validate_cubin(cubin, symbol=None):
+    if not (
+        isinstance(cubin, bytes)
+        and len(cubin) >= 64
+        and cubin.startswith(b"\x7fELF\x02\x01\x01")
+        and int.from_bytes(cubin[18:20], "little") == 190  # EM_CUDA
+    ):
+        label = f" for {symbol!r}" if symbol is not None else ""
+        raise ValueError(f"Expected a 64-bit little-endian CUDA ELF cubin{label}")
+
+
 def export_cuda_host(mod: Module, *, cubin: bytes | None = None) -> str:
     """Return C++ host source with embedded device binaries.
 
@@ -83,13 +94,7 @@ def export_cuda_host(mod: Module, *, cubin: bytes | None = None) -> str:
     if cubin is not None:
         if mod.imports:
             raise ValueError("Passing a raw cubin requires a host module with no device imports")
-        if not (
-            isinstance(cubin, bytes)
-            and len(cubin) >= 64
-            and cubin.startswith(b"\x7fELF\x02\x01\x01")
-            and int.from_bytes(cubin[18:20], "little") == 190  # EM_CUDA
-        ):
-            raise ValueError("Expected a 64-bit little-endian CUDA ELF cubin")
+        _validate_cubin(cubin)
         binaries.append((cubin, ()))
     for imported in mod.imports:
         collect(imported)
