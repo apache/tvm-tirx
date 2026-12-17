@@ -114,6 +114,9 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   ffi::reflection::TypeAttrDef<ffi::MapObj>().attr(
       tvm::script::printer::type_attr::kDocTranslate.name,
       FDocTranslate::FromNative<&MapDocTranslate>());
+  ffi::reflection::TypeAttrDef<ffi::detail::BytesObj>().attr(
+      tvm::script::printer::type_attr::kDocTranslate.name,
+      FDocTranslate::FromNative<&MetadataDocTranslate>());
   ffi::reflection::TypeAttrDef<ffi::ModuleObj>().attr(
       tvm::script::printer::type_attr::kDocTranslate.name,
       FDocTranslate::FromNative<&MetadataDocTranslate>());

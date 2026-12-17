@@ -25,7 +25,6 @@ from tvm_tirx.base import _LOADED_LIBS
 
 from .backend_config import BackendConfig
 from .host import build_cuda_host, export_cuda_host, jit_cuda_host
-from .host_object import build_cuda_host_object
 
 _LAZY_SUBMODULES = {
     "codegen",
@@ -133,7 +132,6 @@ __all__ = [
     "BackendConfig",
     "axis",
     "build_cuda_host",
-    "build_cuda_host_object",
     "codegen",
     "cpp",
     "export_cuda_host",

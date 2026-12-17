@@ -20,6 +20,7 @@
 import glob
 import os
 import platform
+import shutil
 import subprocess
 import warnings
 
@@ -618,12 +619,9 @@ def find_cuda_path():
     """
     if "CUDA_PATH" in os.environ:
         return os.environ["CUDA_PATH"]
-    cmd = ["which", "nvcc"]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    (out, _) = proc.communicate()
-    out = out.decode("utf-8", errors="replace")
-    if proc.returncode == 0:
-        return os.path.realpath(os.path.join(str(out).strip(), "../.."))
+    nvcc = shutil.which("nvcc")
+    if nvcc is not None:
+        return os.path.dirname(os.path.dirname(os.path.realpath(nvcc)))
     cuda_path = "/usr/local/cuda"
     if os.path.exists(os.path.join(cuda_path, "bin/nvcc")):
         return cuda_path

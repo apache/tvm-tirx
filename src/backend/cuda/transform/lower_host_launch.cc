@@ -32,6 +32,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -200,8 +201,7 @@ Expr LaunchConfig(Stmts* stmts, const ffi::Array<PrimExpr>& dims, Expr stream) {
 
 Expr GetLibrary(Stmts* stmts, GlobalVar init) {
   Var slot("library_slot", PtrType::VoidPtrType());
-  stmts->push_back(
-      Bind(slot, Call(slot->ty, static_handle_op(), {StringImm("tirx_cuda_library")})));
+  stmts->push_back(Bind(slot, Call(slot->ty, static_handle_op(), {StringImm(init->name_hint)})));
   Expr callback = Call(PtrType::VoidPtrType(), address_of_op(), {init});
   auto status =
       External(PrimType::Int(32), "tvm/ffi/c_api.h", "TVMFFIHandleInitOnce", {slot, callback});
@@ -210,7 +210,39 @@ Expr GetLibrary(Stmts* stmts, GlobalVar init) {
   return Handle(Load(library));
 }
 
-Stmt LowerLaunch(const CallObj* call, GlobalVar init) {
+using Cubins = ffi::Map<ffi::String, ffi::Bytes>;
+
+// Resolve the image at compile time. Only the unqualified entry name reaches CUDA.
+struct Libraries {
+  Cubins images;
+  UniqueNameSupply names;
+  std::map<std::string, GlobalVar> used;
+
+  std::pair<GlobalVar, StringImm> Resolve(std::string name) {
+    auto dot = name.find('.');
+    std::string symbol;
+    if (dot == std::string::npos) {
+      TVM_FFI_CHECK(images.size() == 1, ValueError)
+          << "Ambiguous CUDA kernel " << name << ". Use 'cubin." << name
+          << "' to select an image from cuda.cubin";
+      symbol = (*images.begin()).first;
+    } else {
+      symbol = name.substr(0, dot);
+      TVM_FFI_CHECK(!symbol.empty() && images.count(symbol), ValueError)
+          << "Unknown cubin symbol '" << symbol << "' for CUDA kernel " << name
+          << ". Declare it in cuda.cubin";
+      name.erase(0, dot + 1);
+    }
+    auto it = used.find(symbol);
+    if (it == used.end()) {
+      std::string suffix = symbol.empty() ? "" : "_" + symbol;
+      it = used.emplace(symbol, GlobalVar(names->FreshName("__tirx_load_library" + suffix))).first;
+    }
+    return {it->second, StringImm(name)};
+  }
+};
+
+Stmt LowerLaunch(const CallObj* call, Libraries* libraries) {
   auto* attrs = call->attrs.as<CallFFIKernelAttr>();
   const auto& args = call->args;
   TVM_FFI_CHECK(attrs && attrs->num_kernel_args >= 0 && !args.empty() &&
@@ -220,6 +252,7 @@ Stmt LowerLaunch(const CallObj* call, GlobalVar init) {
       << "Direct host compilation requires a named kernel with a CUDA LaunchConfig";
   TVM_FFI_CHECK(attrs->kernel_attrs.empty(), ValueError)
       << "Direct CUDA host objects do not yet support kernel attributes";
+  auto [init, entry] = libraries->Resolve(args[0].as<StringImmObj>()->value);
   std::unordered_map<std::string, Expr> fields;
   size_t split = 1 + attrs->num_kernel_args;
   for (size_t i = 0; i < attrs->launch_fields.size(); ++i) {
@@ -227,27 +260,35 @@ Stmt LowerLaunch(const CallObj* call, GlobalVar init) {
         << "Duplicate CUDA launch field " << attrs->launch_fields[i];
   }
   Stmts stmts;
-  Expr params = Parameters(&stmts, args, attrs->num_kernel_args);
-  ffi::Array<PrimExpr> dims;
-  for (std::string group : {"grid", "block"}) {
+  auto dimensions = [&](const std::string& group) {
+    ffi::Array<PrimExpr> values;
     for (char axis : {'x', 'y', 'z'}) {
       std::string key = group + "." + axis;
       TVM_FFI_CHECK(fields.count(key), ValueError) << "Missing CUDA launch dimension " << key;
-      dims.push_back(Dimension(&stmts, group + "_" + axis, fields.at(key)));
+      values.push_back(Dimension(&stmts, group + "_" + axis, fields.at(key)));
       fields.erase(key);
     }
-  }
+    return values;
+  };
+  // A grid expression such as ceildiv(n, threads) can divide by a block extent.
+  // Bound each factor before multiplying, then restore CUlaunchConfig field order.
+  auto block = dimensions("block");
+  const char* limit = "CUDA block must contain at most 1024 threads";
+  for (const auto& extent : block) Require(&stmts, extent <= 1024, limit);
+  Require(&stmts, block[0] * block[1] * block[2] <= 1024, limit);
+  auto dims = dimensions("grid");
+  dims.insert(dims.end(), block.begin(), block.end());
   bool dynamic = fields.count("dynamic_smem_bytes");
   PrimExpr shared = dynamic ? Dimension(&stmts, "shared", fields.at("dynamic_smem_bytes"), true)
                             : PrimExpr(IntImm::Int64(0));
   dims.push_back(shared);
   fields.erase("dynamic_smem_bytes");
+  Expr params = Parameters(&stmts, args, attrs->num_kernel_args);
   auto device = Stack(&stmts, "device", PrimType::Int(32));
   CheckedCall(&stmts, API::kRuntime, "cudaGetDevice", {Handle(device.data())});
   Expr library = GetLibrary(&stmts, init);
   auto kernel = Stack(&stmts, "kernel", PrimType::UInt(64));
-  CheckedCall(&stmts, API::kDriver, "cuLibraryGetKernel",
-              {Handle(kernel.data()), library, args[0]});
+  CheckedCall(&stmts, API::kDriver, "cuLibraryGetKernel", {Handle(kernel.data()), library, entry});
   auto function = Stack(&stmts, "function", PrimType::UInt(64));
   CheckedCall(&stmts, API::kDriver, "cuKernelGetFunction",
               {Handle(function.data()), Handle(Load(kernel))});
@@ -274,14 +315,13 @@ bool IsChecked(const CallObj* call) {
 
 class HostLowerer : public StmtExprMutator {
  public:
-  explicit HostLowerer(GlobalVar init) : init_(init) {}
+  explicit HostLowerer(Libraries* libraries) : libraries_(libraries) {}
 
   Function Apply(Function func) {
     auto body = Mutate(func->body, InplaceMode::kDisallow).ValueOrUnchanged(func->body);
     func.CopyOnWrite()->body = body;
     return func;
   }
-  bool needs_image = false;
 
  private:
   UnchangedOr<Stmt> Mutate_(const EvaluateObj* stmt, InplaceMode mode) final {
@@ -292,8 +332,7 @@ class HostLowerer : public StmtExprMutator {
     // The outer statement is legal. Its operands still have to be expressions.
     (void)Mutate(call->args, mode);
     if (call->op.same_as(call_ffi_kernel_op())) {
-      needs_image = true;
-      return LowerLaunch(call, init_);
+      return LowerLaunch(call, libraries_);
     }
     auto api = call->attrs.as<DictAttrsObj>()->dict.at("cuda_check").cast<ffi::String>();
     TVM_FFI_CHECK(api == "runtime" || api == "driver", ValueError) << "Unknown CUDA API " << api;
@@ -325,18 +364,40 @@ class HostLowerer : public StmtExprMutator {
   UnchangedOr<Expr> Mutate_(const CallObj* call, InplaceMode mode) final {
     TVM_FFI_CHECK(!call->op.same_as(call_ffi_kernel_op()) && !IsChecked(call), ValueError)
         << "A direct CUDA launch or checked call must be used as a statement";
+    // LowerTVMBuiltin would introduce workspace callbacks that a TVM-FFI-only
+    // process cannot initialize. The launcher's own stack storage is independent.
+    static const Op alloc_workspace = Op::Get("tirx.alloc_workspace");
+    static const Op free_workspace = Op::Get("tirx.free_workspace");
+    TVM_FFI_CHECK(!call->op.same_as(alloc_tensor_op()) && !call->op.same_as(alloc_workspace) &&
+                      !call->op.same_as(free_workspace),
+                  ValueError)
+        << "Direct CUDA host objects cannot allocate TIRx workspace. "
+        << "Pass a preallocated tensor as a function argument instead of using T.alloc_tensor";
     return StmtExprMutator::Mutate_(call, mode);
   }
 
-  GlobalVar init_;
+  Libraries* libraries_;
 };
 
-Pass LowerCUDAHostLaunch(Function load, Function unload) {
-  auto transform = [load, unload](IRModule mod, tvm::transform::PassContext) {
+// Bind the final template parameter and keep the native callback signature.
+Function BindCallback(Function callback, Expr value) {
+  auto fresh = tirx::RenewDef(callback);
+  auto subst = ffi::make_object<StmtExprMutator>();
+  auto params = fresh->params;
+  subst->VarRemapSet(params.back(), value);
+  params.pop_back();
+  auto body = subst->Mutate(fresh->body).ValueOrUnchanged(fresh->body);
+  return Function(params, body, fresh->ret_type, fresh->attrs);
+}
+
+Pass LowerCUDAHostLaunch(Cubins images, Function load, Function unload) {
+  TVM_FFI_CHECK(load->params.size() == 2 && unload->params.size() == 1, ValueError)
+      << "Expected CUDA callbacks load(out, image) and unload(key)";
+  auto transform = [images, load, unload](IRModule mod, tvm::transform::PassContext) {
     UniqueNameSupply names(mod->functions.begin(), mod->functions.end(),
                            [](const auto& kv) { return kv.first->name_hint; });
-    GlobalVar init(names->FreshName("__tirx_load_library"));
-    auto lower = ffi::make_object<HostLowerer>(init);
+    Libraries libraries{images, names, {}};
+    auto lower = ffi::make_object<HostLowerer>(&libraries);
     ffi::Optional<Target> target;
     auto funcs = mod->functions;
     auto* result = mod.CopyOnWrite();
@@ -345,13 +406,16 @@ Pass LowerCUDAHostLaunch(Function load, Function unload) {
       if (!target) target = f->GetAttr(tvm::attr::kTarget);
       result->Update(gv, lower->Apply(f));
     }
-    if (lower->needs_image) {
+    for (const auto& [symbol, init] : libraries.used) {
       TVM_FFI_CHECK(target.has_value(), ValueError) << "Expected a bound host target";
       auto attach = [&](Function f) {
         return WithAttrs(f, {{tvm::attr::kTarget.name, target.value()}});
       };
-      result->Add(init, attach(lower->Apply(load)));
-      result->Add(GlobalVar(names->FreshName("__tirx_unload_library")), attach(unload));
+      auto image = GenericConst(PtrType::VoidPtrType(), images.at(symbol));
+      result->Add(init, attach(lower->Apply(BindCallback(load, image))));
+      // The private loader name keys the same static handle in GetLibrary.
+      auto dtor = BindCallback(unload, StringImm(init->name_hint));
+      result->Add(GlobalVar(names->FreshName("__tirx_unload_library")), attach(dtor));
     }
     return mod;
   };

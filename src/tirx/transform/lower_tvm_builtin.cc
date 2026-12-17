@@ -39,6 +39,8 @@
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
+#include <string_view>
+
 #include "ir_utils.h"
 
 namespace tvm {
@@ -248,6 +250,15 @@ class BuiltinLower : public StmtExprMutator {
       return rewritten;
     auto call = std::move(rewritten).ValueOrUnchanged(ffi::GetRef<Expr>(op)).as_or_throw<Call>();
     if (call->op.same_as(call_ffi_kernel_op())) {
+      // Only a CUDA launch with a qualified image name needs cubin resolution.
+      // Never fall through to a global packed function with the same name.
+      const auto* attrs = call->attrs.as<CallFFIKernelAttr>();
+      const auto* name = call->args.empty() ? nullptr : call->args[0].as<StringImmObj>();
+      if (attrs && !attrs->launch_fields.empty() && name) {
+        std::string_view symbol(name->value.data(), name->value.size());
+        TVM_FFI_CHECK(symbol.find('.') == std::string_view::npos, ValueError)
+            << "Qualified CUDA kernel " << name->value << " requires a cuda.cubin module attribute";
+      }
       return Call(call->ty, call_packed_op(), call->args, call->attrs, call->ty_args, call->loc);
     }
     op = call.get();

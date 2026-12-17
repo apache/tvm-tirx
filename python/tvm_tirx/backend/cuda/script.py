@@ -62,17 +62,36 @@ def runtime_call(name: str, *args):
     return _checked_call("runtime", name, args)
 
 
-def launch(kernel: str, args, config: LaunchConfig):
-    """Launch a named CUDA kernel from host TVMScript on the configured grid.
+def launch(kernel: str, grid, block, args=(), *, stream=None, dynamic_smem_bytes=None, **options):
+    """Launch a named CUDA kernel from host TVMScript.
 
-    Pass device pointers and scalars in kernel ABI order. Use
-    :func:`tvm_tirx.backend.cuda.build_cuda_host_object` to embed a precompiled cubin.
+    Each of ``grid`` and ``block`` accepts an integer expression or a tuple of
+    one to three expressions in x, y, z order. Missing dimensions default to 1.
+    Pass device pointers and scalars in ``args`` in kernel ABI order. For example,
+    ``T.cuda.launch("add_one", T.ceildiv(n, threads), threads, (x.data, y.data, n))``.
+
+    Pass additional launch fields by keyword. Direct cubin launches support
+    ``stream`` and ``dynamic_smem_bytes``. Set ``cuda.cubin`` on
+    the IRModule to raw bytes or a map from symbols to bytes. Use ``"symbol.kernel"``
+    to select an image. With one image the kernel name alone is sufficient.
     """
+    from tvm_tirx.script.ir_builder.stmt import unpack_
     from tvm_tirx.tirx.op import call_ffi_kernel
 
-    if not isinstance(kernel, str) or not kernel.isascii() or not kernel.isidentifier():
-        raise ValueError(f"Expected a CUDA kernel symbol spelled as a C identifier, got {kernel!r}")
-    return call_ffi_kernel(kernel, *args, launch=config)
+    if not (
+        isinstance(kernel, str)
+        and kernel.isascii()
+        and all(part.isidentifier() for part in kernel.split(".", 1))
+    ):
+        raise ValueError(f"Expected CUDA kernel symbol 'kernel' or 'cubin.kernel', got {kernel!r}")
+    config = LaunchConfig(
+        grid=unpack_(grid),
+        block=unpack_(block),
+        stream=stream,
+        dynamic_smem_bytes=dynamic_smem_bytes,
+        **options,
+    )
+    return call_ffi_kernel(kernel, *unpack_(args), launch=config)
 
 
 class _CpAsyncRaw:
