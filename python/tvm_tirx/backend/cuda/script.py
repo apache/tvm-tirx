@@ -65,8 +65,8 @@ def runtime_call(name: str, *args):
 def launch(kernel: str, args, config: LaunchConfig):
     """Launch a named CUDA kernel from host TVMScript on the configured grid.
 
-    Pass device pointers and scalars in kernel ABI order. Use
-    :func:`tvm_tirx.backend.cuda.build_cuda_host_object` to embed a precompiled cubin.
+    Pass device pointers and scalars in kernel ABI order. To launch a precompiled
+    kernel, set the IRModule attribute ``cuda.cubin`` and use :func:`tvm_tirx.compile`.
     """
     from tvm_tirx.tirx.op import call_ffi_kernel
 

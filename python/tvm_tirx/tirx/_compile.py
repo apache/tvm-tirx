@@ -171,7 +171,8 @@ def compile(  # pylint: disable=redefined-builtin
     Parameters
     ----------
     mod : Union[Function, IRModule]
-        The input to be compiled.
+        The input to be compiled. A CUDA host module can attach a precompiled
+        kernel image as raw bytes in its ``cuda.cubin`` module attribute.
     target : Optional[Union[str, Target]]
         The target for compilation, including backend configuration defaults.
     pipeline : Union[None, str, tvm_tirx.ir.transform.Pass]
@@ -182,6 +183,11 @@ def compile(  # pylint: disable=redefined-builtin
     tvm_tirx.codegen.Executable
         An executable combining both host and device code.
     """
+    return _compile(mod, target, pipeline)
+
+
+def _compile(mod, target, pipeline, *, cuda_object=False):
+    """Share target selection, lowering and codegen with the raw CUDA object exporter."""
     # Convert Function to IRModule
     if isinstance(mod, Function):
         mod = tvm_tirx.IRModule.from_expr(mod)
@@ -238,6 +244,13 @@ def compile(  # pylint: disable=redefined-builtin
     # Step 4: Get host and device modules
     host_mod, device_mod_dict = _split_host_device_modules(mod)
 
+    # Direct launches must be resolved before LowerTVMBuiltin turns them into packed calls.
+    has_cubin = cuda_object or "cuda.cubin" in host_mod.attrs
+    if has_cubin:
+        from tvm_tirx.backend.cuda.host_object import _lower_cuda_host
+
+        host_mod = _lower_cuda_host(host_mod, device_mod_dict, target, target_host)
+
     # Step 5: Apply finalization passes
     host_mod = finalize_host_passes()(host_mod)
     device_mod_dict = {
@@ -246,7 +259,12 @@ def compile(  # pylint: disable=redefined-builtin
     }
 
     # Convert TIR IRModules to runtime Module by calling target.build
-    return Executable(_codegen_host_and_device(host_mod, device_mod_dict, target_host))
+    module = _codegen_host_and_device(host_mod, device_mod_dict, target_host)
+    if has_cubin:
+        from tvm_tirx.backend.cuda.host_object import _emit_cuda_host
+
+        return _emit_cuda_host(host_mod, module, target_host, object_only=cuda_object)
+    return Executable(module)
 
 
 # C++ compiler consumers link the generated runtime module directly.
