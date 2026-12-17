@@ -72,9 +72,11 @@ PrimExpr EncodeFiniteFP8(PrimExpr input, const FloatConfig& fp, PrimType target)
   PrimExpr normal = (rounded >> shift) - ((127 - fp.bias) << fp.mantissa);
   // At this offset one float32 ULP is one FP8 subnormal step. The addition
   // rounds to nearest even, including carry into the smallest normal.
-  PrimExpr offset = MakeConst(f32, std::ldexp(1.0, 1 - fp.bias + shift));
-  PrimExpr subnormal =
-      ReinterpretAsUInt(tirx::reinterpret(f32, magnitude) + offset) - ReinterpretAsUInt(offset);
+  int offset_exponent = 1 - fp.bias + shift;
+  PrimExpr offset = MakeConst(f32, std::ldexp(1.0, offset_exponent));
+  // Reinterpreting a literal would make CUDA codegen take its address.
+  PrimExpr offset_bits = MakeConst(u32, (127 + offset_exponent) << 23);
+  PrimExpr subnormal = ReinterpretAsUInt(tirx::reinterpret(f32, magnitude) + offset) - offset_bits;
   PrimExpr value = Select(magnitude < ((128 - fp.bias) << 23), subnormal, normal);
   PrimExpr result = value | sign;
   if (fp.nan_style == FloatConfig::NaNStyle::kNegativeZero) {

@@ -111,7 +111,7 @@ def cast_to_uint8(f8_dtype: str, promote_dtype: str, v):
         offset = T.float32(2.0**14)
         subnormal = T.reinterpret(
             T.reinterpret(magnitude, ty="float32") + offset, ty="uint32"
-        ) - T.reinterpret(offset, ty="uint32")
+        ) - T.uint32((127 + 14) << 23)
         value = T.Select(magnitude < T.uint32(121 << 23), subnormal, normal)
         return T.Cast("uint8", T.Select(value >= T.uint32(127), T.uint32(127), value) | sign)
     else:  # f8_dtype == "float8_e5m2"
