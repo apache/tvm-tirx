@@ -57,6 +57,57 @@ def _wrapper():
     return wrapper
 
 
+def test_launch_shorthand():
+    """Inline fields and compact tensor arguments use the existing kernel call IR."""
+    n = T.dynamic("n")
+
+    @T.function
+    def short(x: T.Tensor((n,), T.float32), stream: T.handle, shared: T.int64):
+        T.cuda.launch("ping", grid=1, block=1, stream=T.cuda.default_stream())
+        T.cuda.launch(
+            "work", (x, n), grid=(n, 2), block=32, stream=stream, dynamic_smem_bytes=shared
+        )
+
+    @T.function
+    def explicit(x: T.Tensor((n,), T.float32), stream: T.handle, shared: T.int64):
+        T.cuda.launch(
+            "ping",
+            (),
+            T.cuda.LaunchConfig(grid=1, block=1, stream=T.reinterpret(T.uint64(0), ty="handle")),
+        )
+        T.cuda.launch(
+            "work",
+            (x.data, n),
+            T.cuda.LaunchConfig(grid=(n, 2), block=32, stream=stream, dynamic_smem_bytes=shared),
+        )
+
+    tvm_tirx.ir.assert_structural_equal(short.body, explicit.body, map_free_vars=True)
+    parsed = tvm_tirx.script.from_source(short.script(), extra_vars={"T": T})
+    tvm_tirx.ir.assert_structural_equal(short, parsed)
+
+
+def test_launch_shorthand_diagnostics():
+    config = T.cuda.LaunchConfig(grid=1, block=1)
+    with pytest.raises(TypeError, match="cannot mix"):
+        T.cuda.launch("ping", config=config, grid=2)
+    with pytest.raises(TypeError, match="block"):
+        T.cuda.launch("ping", grid=1)
+    with pytest.raises(ValueError, match=r"ping.*grid.*positive"):
+        T.cuda.launch("ping", grid=0, block=1)
+    tensor = T.Var("x", T.Tensor((8,), T.float32))
+    for arg in (tensor, 1):
+        with pytest.raises(TypeError, match="argument sequence"):
+            T.cuda.launch("work", arg, config)
+    with pytest.raises(TypeError, match=r"work argument 1.*region"):
+        T.cuda.launch("work", (tensor[1:3],), config)
+    for ty in (
+        T.Tensor((8,), T.float32, scope="shared"),
+        T.Tensor((8,), T.float32, layout=T.TileLayout(T.S[8] + 1)),
+    ):
+        with pytest.raises(TypeError, match=r"work argument 2.*compact global tensor"):
+            T.cuda.launch("work", (tensor, T.Var("y", ty)), config)
+
+
 def test_cubin_diagnostics():
     with pytest.raises(ValueError, match="CUDA kernel symbol"):
         T.cuda.launch("not valid", (), T.cuda.LaunchConfig(grid=1, block=1))
@@ -73,6 +124,10 @@ def test_cubin_diagnostics():
     header = bytearray(64)
     header[:7] = b"\x7fELF\x02\x01\x01"
     host = target.with_host("c")
+    with pytest.raises(ValueError, match="add_one requires a cubin"):
+        tvm_tirx.compile(wrapper, target=host)
+    with pytest.raises(ValueError, match="add_one requires a cubin"):
+        build_cuda_host_object(wrapper, target=host)
     for invalid in (b"\x7fELF", bytes(header)):
         with pytest.raises(ValueError, match="CUDA ELF cubin"):
             build_cuda_host_object(wrapper, target=host, cubin=invalid)
@@ -118,7 +173,7 @@ def test_cubin_module_metadata():
 
         @T.function
         def main():
-            T.cuda.launch("ping", (), T.cuda.LaunchConfig(grid=1, block=1))
+            T.cuda.launch("ping", grid=1, block=1)
 
     assert Program.get_attr("cuda.cubin") == image
     assert "Metadata omitted" in Program.script()
@@ -162,8 +217,7 @@ def test_specialize_launch_sites():
     @T.function
     def sites(stream: T.handle, shared: T.int64):
         # An explicit null stream selects the CUDA default even under use_raw_stream.
-        null = T.reinterpret(T.uint64(0), ty="handle")
-        T.cuda.launch("ping", (), T.cuda.LaunchConfig(grid=1, block=1, stream=null))
+        T.cuda.launch("ping", grid=1, block=1, stream=T.cuda.default_stream())
         T.cuda.launch(
             "other",
             (T.int32(7),),
@@ -232,12 +286,13 @@ def test_cuda_host_call_builders():
         T.cuda.driver("cuCtxSetCurrent", ctx)
         T.cuda.driver("cuDevicePrimaryCtxRelease", device)
 
-    lowered = LowerCUDAHostLaunch(b"")(tvm_tirx.IRModule.from_expr(calls))
+    lowered = LowerCUDAHostLaunch()(tvm_tirx.IRModule.from_expr(calls))
     assert tvm_tirx.tirx.analysis.check_well_formed(lowered)
     text = lowered.script()
     assert text.count('"cudaGetDevice"') == text.count('"cuDevicePrimaryCtxRetain"') == 1
     assert text.count("TVMFFIErrorSetRaisedFromCStrParts") == 6
     assert "cuda_check" not in text and "cuLibraryLoadData" not in text
+    assert "static_handle" not in text and "cuLibraryUnload" not in text
 
     with pytest.raises(ValueError, match="CUDA output"):
         T.cuda.driver("cuDeviceGet", 0, out="float64")
@@ -337,15 +392,11 @@ def test_compile_cubin(host, cubin, tmp_path):
         @T.function
         def main(x: T.Tensor((n,), T.float32), y: T.Tensor((n,), T.float32)):
             if n > 0:
-                T.cuda.launch(
-                    "add_one",
-                    (x.data, y.data, n),
-                    T.cuda.LaunchConfig(grid=T.ceildiv(n, 64), block=64),
-                )
+                T.cuda.launch("add_one", (x, y, n), grid=T.ceildiv(n, 64), block=64)
 
         @T.function
         def other():
-            T.cuda.launch("ping", (), T.cuda.LaunchConfig(grid=1, block=1))
+            T.cuda.launch("ping", grid=1, block=1)
 
     target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
     ex = tvm_tirx.compile(Program, target=target)
@@ -376,6 +427,36 @@ def test_compile_cubin(host, cubin, tmp_path):
 
 @pytest.mark.gpu
 @pytest.mark.skipif(sys.platform != "linux" or not env.has_cuda(), reason="requires Linux and CUDA")
+@pytest.mark.parametrize("host", ["c", "llvm"])
+def test_checked_calls_without_cubin(host):
+    @T.function
+    def query(ordinal: T.int32) -> T.int32:
+        T.cuda.driver("cuInit", 0)
+        device = T.cuda.driver("cuDeviceGet", ordinal, out="int32")
+        T.cuda.runtime("cudaSetDevice", device)
+        return T.cuda.runtime("cudaGetDevice", out="int32")
+
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
+    obj = build_cuda_host_object(query, target=target)
+    for symbol in (
+        b"cuLibraryLoadData",
+        b"cuLibraryUnload",
+        b"cuLaunchKernelEx",
+        b"TVMFFIHandleInitOnce",
+    ):
+        assert symbol not in obj
+    mod = _load_object(obj)
+    with pytest.raises(RuntimeError, match="cuDeviceGet"):
+        mod["query"](-1)
+    assert mod["query"](0) == 0
+    ex = tvm_tirx.compile(query, target=target)
+    with pytest.raises(RuntimeError, match="cuDeviceGet"):
+        ex["query"](-1)
+    assert ex["query"](0) == 0
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(sys.platform != "linux" or not env.has_cuda(), reason="requires Linux and CUDA")
 @pytest.mark.parametrize("host_kind", ["c", "llvm", "cuda_host"])
 def test_standalone_raw_cubin(host_kind, cubin, tmp_path, monkeypatch):
     """A native TVM-FFI process can run a single deployed library."""
@@ -397,10 +478,10 @@ def test_standalone_raw_cubin(host_kind, cubin, tmp_path, monkeypatch):
         else:
             T.cuda.launch(
                 "add_one",
-                (x.data, y.data, T.Cast("int32", n)),
-                T.cuda.LaunchConfig(
-                    grid=T.ceildiv(n, threads), block=threads, dynamic_smem_bytes=128
-                ),
+                (x, y, n),
+                grid=T.ceildiv(n, threads),
+                block=threads,
+                dynamic_smem_bytes=128,
             )
 
     target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host_kind)
@@ -460,8 +541,9 @@ def test_standalone_raw_cubin(host_kind, cubin, tmp_path, monkeypatch):
             x = tvm_tirx.runtime.tensor(values, dev)
             y = tvm_tirx.runtime.empty(values.shape, "float32", dev)
             with tvm_ffi.use_raw_stream(dev, stream):
-                with pytest.raises(RuntimeError, match=r"cuLaunchKernelEx: .*invalid"):
-                    run(x, y, 2048)
+                for invalid in (0, 2048):
+                    with pytest.raises(ValueError, match=r"add_one.*block\.x"):
+                        run(x, y, invalid)
                 run(x, y, 64)
                 dev.sync(stream)
             np.testing.assert_array_equal(y.numpy(), values + 1)
@@ -567,13 +649,18 @@ def test_direct_launch_configuration(host, cubin):
         x: T.Tensor((1,), T.float32),
         y: T.Tensor((1,), T.float32),
         grid: T.int64,
+        width: T.int64,
+        depth: T.int64,
         shared: T.int64,
         stream: T.handle,
     ):
         T.cuda.launch(
             "add_one",
-            (x.data, y.data, 1),
-            T.cuda.LaunchConfig(grid=grid, block=1, dynamic_smem_bytes=shared, stream=stream),
+            (x, y, 1),
+            grid=grid,
+            block=(width, 1, depth),
+            dynamic_smem_bytes=shared,
+            stream=stream,
         )
 
     target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
@@ -586,14 +673,26 @@ def test_direct_launch_configuration(host, cubin):
     handle = ctypes.c_void_p(stream)
     try:
         for grid in (0, 2**32):
-            with pytest.raises(ValueError, match="Invalid CUDA launch dimension"):
-                run(x, y, grid, 0, handle)
+            with pytest.raises(
+                ValueError, match=r"Invalid CUDA launch dimension.*add_one.*grid\.x"
+            ):
+                run(x, y, grid, 1, 1, 0, handle)
+        for depth in (0, 2**32 - 1):
+            with pytest.raises(ValueError, match=r"add_one.*block\.z"):
+                run(x, y, 1, 1, depth, 0, handle)
+        with pytest.raises(ValueError, match="add_one block must contain at most 1024"):
+            run(x, y, 1, 33, 32, 0, handle)
         for shared in (-1, 2**32):
-            with pytest.raises(ValueError, match="Invalid shared memory size"):
-                run(x, y, 1, shared, handle)
+            with pytest.raises(
+                ValueError, match=r"Invalid shared memory size.*add_one.*dynamic_smem_bytes"
+            ):
+                run(x, y, 1, 1, 1, shared, handle)
         with pytest.raises(ValueError, match="exceeds the CUDA device limit"):
-            run(x, y, 1, 2**30, handle)
-        run(x, y, 1, 128, handle)
+            run(x, y, 1, 1, 1, 2**30, handle)
+        # A valid thread count can still exceed the device limit on block.z.
+        with pytest.raises(RuntimeError, match=r"cuLaunchKernelEx: .*invalid"):
+            run(x, y, 1, 1, 128, 0, handle)
+        run(x, y, 1, 1, 1, 128, handle)
         dev.sync(stream)
         np.testing.assert_array_equal(y.numpy(), [42])
     finally:

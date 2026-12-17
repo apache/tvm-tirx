@@ -170,14 +170,15 @@ def _unload_template():
     return unload
 
 
-def LowerCUDAHostLaunch(cubin: bytes):
+def LowerCUDAHostLaunch(cubin: bytes | None = None):
     """Lower checked CUDA calls and named launches into standalone host IR.
 
-    Run after packed entry generation and before LowerTVMBuiltin. The generated
-    module owns one read-only copy of the cubin and one lazily initialized handle.
-    The C and LLVM host backends consume the same module.
+    Run after packed entry generation and before LowerTVMBuiltin. Omit the
+    image for checked calls alone. Named launches require a cubin and share
+    one lazily initialized library across the module.
     """
+    lower = get_global_func("tirx.backend.cuda.transform.LowerCUDAHostLaunch")
+    if cubin is None:
+        return lower(None, None, None)
     image = ir.GenericConst(ir.PtrType(ir.PrimType("void")), cubin)
-    return get_global_func("tirx.backend.cuda.transform.LowerCUDAHostLaunch")(
-        _load_library(image), _unload_template(), _launch_template()
-    )
+    return lower(_load_library(image), _unload_template(), _launch_template())

@@ -48,6 +48,7 @@ Functions
    :template: autosummary/callable.rst
 
    launch
+   default_stream
    driver
    runtime
    driver_call

@@ -245,11 +245,15 @@ def _compile(mod, target, pipeline, *, cuda_object=False):
     host_mod, device_mod_dict = _split_host_device_modules(mod)
 
     # Direct launches must be resolved before LowerTVMBuiltin turns them into packed calls.
-    has_cubin = cuda_object or "cuda.cubin" in host_mod.attrs
-    if has_cubin:
+    direct_host = None
+    if cuda_object or "cuda.cubin" in host_mod.attrs or (target and target.kind.name == "cuda"):
         from tvm_tirx.backend.cuda.host_object import _lower_cuda_host
 
-        host_mod = _lower_cuda_host(host_mod, device_mod_dict, target, target_host)
+        direct_host = _lower_cuda_host(
+            host_mod, device_mod_dict, target, target_host, required=cuda_object
+        )
+        if direct_host is not None:
+            host_mod = direct_host
 
     # Step 5: Apply finalization passes
     host_mod = finalize_host_passes()(host_mod)
@@ -260,7 +264,7 @@ def _compile(mod, target, pipeline, *, cuda_object=False):
 
     # Convert TIR IRModules to runtime Module by calling target.build
     module = _codegen_host_and_device(host_mod, device_mod_dict, target_host)
-    if has_cubin:
+    if direct_host is not None:
         from tvm_tirx.backend.cuda.host_object import _emit_cuda_host
 
         return _emit_cuda_host(host_mod, module, target_host, object_only=cuda_object)

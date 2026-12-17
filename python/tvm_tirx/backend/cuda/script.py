@@ -44,17 +44,59 @@ from .tile.instructions import make_namespace as _make_tensor_namespace
 # pylint: disable=protected-access
 
 
-def launch(kernel: str, args, config: LaunchConfig):
-    """Launch a named CUDA kernel from host TVMScript on the configured grid.
+def default_stream():
+    """Select CUDA's null stream explicitly, even when TVM-FFI has a current stream."""
+    from tvm_tirx.script import tirx as T
 
-    Pass device pointers and scalars in kernel ABI order. To launch a precompiled
-    kernel, set the IRModule attribute ``cuda.cubin`` and use :func:`tvm_tirx.compile`.
+    return T.reinterpret(T.uint64(0), ty="handle")
+
+
+def _kernel_arg(kernel, index, arg):
+    from tvm_tirx.tirx import TensorType
+
+    if isinstance(arg, _ir.TensorRegion):
+        raise TypeError(f"{kernel} argument {index} is a region. Pass an explicit pointer.")
+    if isinstance(arg, _ir.Expr) and isinstance(arg.ty, TensorType):
+        if arg.ty.scope.name != "global" or not arg.ty.has_default_layout():
+            raise TypeError(
+                f"{kernel} argument {index} requires a compact global tensor with zero origin. "
+                "Pass an explicit pointer for other layouts."
+            )
+        return arg.data
+    return arg
+
+
+def launch(kernel: str, args=(), config: LaunchConfig | None = None, **fields):
+    """Launch a named CUDA kernel from host TVMScript.
+
+    Supply ``grid``, ``block`` and other launch fields as keywords, or pass a
+    reusable ``LaunchConfig``. Arguments follow the kernel ABI. Compact global
+    tensors with zero origin pass their data pointers. Scalar widths are preserved.
+    To launch a precompiled kernel, set the IRModule attribute ``cuda.cubin``
+    and use :func:`tvm_tirx.compile`.
+
+    .. code-block:: python
+
+        T.cuda.launch("add_one", (x, y, n), grid=T.ceildiv(n, 256), block=256)
+        T.cuda.launch("ping", grid=1, block=1, stream=T.cuda.default_stream())
     """
+    from collections.abc import Iterable
+
     from tvm_tirx.tirx.op import call_ffi_kernel
 
     if not isinstance(kernel, str) or not kernel.isascii() or not kernel.isidentifier():
         raise ValueError(f"Expected a CUDA kernel symbol spelled as a C identifier, got {kernel!r}")
-    return call_ffi_kernel(kernel, *args, launch=config)
+    if config is None:
+        try:
+            config = LaunchConfig(**fields)
+        except (TypeError, ValueError) as err:
+            raise type(err)(f"Invalid launch for {kernel}. {err}") from None
+    elif fields:
+        raise TypeError(f"{kernel} cannot mix a LaunchConfig with launch fields {tuple(fields)}")
+    if isinstance(args, (str, bytes, _ir.Expr)) or not isinstance(args, Iterable):
+        raise TypeError(f"{kernel} expects an argument sequence. Use (arg,) for one argument.")
+    operands = [_kernel_arg(kernel, i, arg) for i, arg in enumerate(args, 1)]
+    return call_ffi_kernel(kernel, *operands, launch=config)
 
 
 class _CpAsyncRaw:

@@ -101,10 +101,7 @@ the usual ``tvm_tirx.compile`` entry point.
    @T.function
    def wrapper(x: T.Tensor((n,), T.float32), y: T.Tensor((n,), T.float32)):
        if n > 0:
-           T.cuda.launch(
-               "add_one", (x.data, y.data, n),
-               T.cuda.LaunchConfig(grid=T.ceildiv(n, 256), block=256),
-           )
+           T.cuda.launch("add_one", (x, y, n), grid=T.ceildiv(n, 256), block=256)
 
    image = Path("add_one.cubin").read_bytes()
    program = tvm_tirx.IRModule.from_expr(wrapper).with_attr("cuda.cubin", image)
@@ -126,10 +123,7 @@ loads the image lazily on the first launch.
        @T.function
        def main(x: T.Tensor((n,), T.float32), y: T.Tensor((n,), T.float32)):
            if n > 0:
-               T.cuda.launch(
-                   "add_one", (x.data, y.data, n),
-                   T.cuda.LaunchConfig(grid=T.ceildiv(n, 256), block=256),
-               )
+               T.cuda.launch("add_one", (x, y, n), grid=T.ceildiv(n, 256), block=256)
 
    ex = tvm_tirx.compile(Program, target="cuda")
    ex(x, y)
@@ -140,6 +134,25 @@ image cannot also contain generated device kernels or external module
 imports. Ordinary host/device programs without this attribute continue
 to compile their device regions as usual.
 
+For a compact global tensor with a zero-origin layout, passing ``x`` is
+equivalent to passing ``x.data``. A region or a noncompact layout needs an
+explicit pointer and any strides expected by the kernel. Scalar arguments
+keep their types. Here ``n`` is declared as ``int32`` to match the kernel's
+``int`` parameter. The compiler does not infer a signature from the cubin.
+
+Inline fields go through the same validation as ``T.cuda.LaunchConfig``.
+To reuse settings, pass a configuration in place of the inline fields.
+The following host function reuses the same grid and block for two launches.
+
+.. code-block:: python
+
+   config = T.cuda.LaunchConfig(grid=1, block=1)
+
+   @T.function
+   def twice():
+       T.cuda.launch("ping", config=config)
+       T.cuda.launch("ping", config=config)
+
 On native 64-bit Linux, use a host-only wrapper and one cubin containing one
 or more kernels. The GPU must support the image. Pass arguments in kernel
 ABI order, using the exact widths declared by the kernel. The wrapper
@@ -147,11 +160,17 @@ supports an empty argument tuple, device pointers, signed and unsigned
 8-, 16-, 32- and 64-bit integers, FP16, BF16, FP32 and FP64.
 
 Each launch can set a three-dimensional grid and block, a stream and a
-dynamic shared memory size in bytes. Omitting the stream uses the current
-TVM-FFI stream for the device. Passing a null stream explicitly selects
-the CUDA default stream. When static and dynamic shared memory together
-exceed the default limit, the wrapper checks the device's opt-in limit
-and configures the function before launching it.
+dynamic shared memory size in bytes. The grid and block dimensions must be
+positive. A block can contain at most 1024 threads, including when its
+dimensions are computed at run time.
+
+* Omit ``stream`` to use the current TVM-FFI stream for the device.
+* Pass ``stream=T.cuda.default_stream()`` to select CUDA's null stream.
+* Pass a stream handle to enqueue work on that stream.
+
+When static and dynamic shared memory together exceed the default limit,
+the wrapper checks the device's opt-in limit and configures the function
+before launching it.
 
 Both ``host="llvm"`` and ``host="c"`` use the same lowering. At each
 ``T.cuda.launch`` site, the C++ pass packs the variable-length argument
@@ -200,19 +219,35 @@ returning ``CUresult`` and ``T.cuda.runtime`` for CUDA Runtime APIs returning
 argument is an output pointer to a 32-bit integer or an opaque handle,
 use ``out="int32"`` or ``out="handle"`` and supply the remaining arguments.
 The builder allocates a host stack slot and returns a read of that slot.
+If no function in the module launches a named kernel, omit ``cuda.cubin``.
+The resulting object needs no library loader or destructor.
 
 .. code-block:: python
 
-   T.cuda.driver("cuInit", 0)
-   device = T.cuda.runtime("cudaGetDevice", out="int32")
-   T.cuda.runtime("cudaSetDevice", device)
-   context = T.cuda.driver("cuCtxGetCurrent", out="handle")
+   @T.function
+   def device_count() -> T.int32:
+       return T.cuda.runtime("cudaGetDeviceCount", out="int32")
+
+   query = tvm_tirx.compile(device_count, target="cuda")
+   count = query["device_count"]()
+
+Checked calls also compose with launches. For example, a host function
+can select a device by ordinal before launching a kernel without arguments.
+
+.. code-block:: python
+
+   @T.function
+   def run_on(ordinal: T.int32):
+       T.cuda.driver("cuInit", 0)
+       device = T.cuda.driver("cuDeviceGet", ordinal, out="int32")
+       T.cuda.runtime("cudaSetDevice", device)
+       T.cuda.launch("ping", grid=1, block=1)
 
 For other signatures, pass every argument explicitly, including any output
 pointers. The lower-level forms ``T.evaluate(T.cuda.driver_call(...))``
 and ``T.evaluate(T.cuda.runtime_call(...))`` remain available.
 
-``LowerCUDAHostLaunch(cubin)`` expands each checked statement into one
+``LowerCUDAHostLaunch`` expands each checked statement into one
 external C call and a branch on its status. Failure raises a TVM-FFI error
 with the API name and CUDA error string. For functions returning data or
 calls whose status the wrapper handles itself, use ``T.call_extern``.

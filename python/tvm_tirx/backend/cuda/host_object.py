@@ -26,9 +26,11 @@ from pathlib import Path
 from tvm_tirx import tirx
 
 
-def build_cuda_host_object(mod, *, cubin: bytes, target) -> bytes:
-    """Compile host TIRx for the native 64-bit Linux CPU and embed one raw cubin.
+def build_cuda_host_object(mod, *, target, cubin: bytes | None = None) -> bytes:
+    """Compile CUDA host TIRx for the native 64-bit Linux CPU.
 
+    Supply one raw cubin for named kernel launches. Host functions that only
+    call the CUDA Driver or Runtime API can omit it.
     Use a CUDA target with a C or LLVM host. The relocatable ELF exports TVM-FFI
     entry points. Link it with TVM-FFI, the CUDA driver and cudart,
     or load it with TVM-FFI ORC after making the CUDA libraries visible.
@@ -40,32 +42,67 @@ def build_cuda_host_object(mod, *, cubin: bytes, target) -> bytes:
 
     if isinstance(mod, tirx.Function):
         mod = IRModule.from_expr(mod)
-    if "cuda.cubin" in mod.attrs:
-        raise ValueError("Supply the cubin once, either on the module or as cubin=")
-    return _compile(mod.with_attr("cuda.cubin", cubin), target, "default", cuda_object=True)
+    if cubin is not None:
+        if "cuda.cubin" in mod.attrs:
+            raise ValueError("Supply the cubin once, either on the module or as cubin=")
+        mod = mod.with_attr("cuda.cubin", cubin)
+    return _compile(mod, target, "default", cuda_object=True)
 
 
-def _lower_cuda_host(mod, devices, target, host):
-    """Consume the module image before packed calls are lowered."""
+def _uses_direct_calls(mod, *, named_launches):
+    """Recognize checked calls and unresolved launches without claiming device imports."""
+    import tvm_ffi
+
+    from tvm_tirx import ir
+
+    found = False
+
+    def visit(call):
+        nonlocal found
+        name = getattr(call.op, "name", None)
+        if name == "tirx.call_extern" and call.attrs and "cuda_check" in call.attrs:
+            found = True
+        if (
+            named_launches
+            and name == "tirx.call_ffi_kernel"
+            and getattr(call.attrs, "launch_fields", None)
+        ):
+            found = True
+
+    tvm_ffi.structural_walk(mod, (ir.Call, visit))
+    return found
+
+
+def _lower_cuda_host(mod, devices, target, host, *, required):
+    """Return direct host IR, or None to retain ordinary device and packed calls."""
     from tvm_tirx.backend.cuda.transform import LowerCUDAHostLaunch
 
+    has_imports = bool(devices or mod.get_attr("external_mods"))
     image = mod.attrs.get("cuda.cubin")
-    if not (
-        isinstance(image, bytes)
-        and len(image) >= 64
-        and image.startswith(b"\x7fELF\x02\x01\x01")
-        and int.from_bytes(image[18:20], "little") == 190
+    if "cuda.cubin" in mod.attrs:
+        if not (
+            isinstance(image, bytes)
+            and len(image) >= 64
+            and image.startswith(b"\x7fELF\x02\x01\x01")
+            and int.from_bytes(image[18:20], "little") == 190
+        ):
+            raise ValueError("Expected a 64-bit little-endian CUDA ELF cubin")
+    elif not required and not _uses_direct_calls(
+        mod, named_launches=not has_imports and host.kind.name != "cuda_host"
     ):
-        raise ValueError("Expected a 64-bit little-endian CUDA ELF cubin")
+        return None
+
     if target is None or target.kind.name != "cuda":
         raise ValueError("Expected a CUDA device target")
     if host.kind.name not in ("c", "llvm"):
         raise ValueError("Direct CUDA host objects require a C or LLVM host backend")
     if not sys.platform.startswith("linux") or sys.maxsize <= 2**32:
         raise ValueError("Direct CUDA host objects require 64-bit Linux")
-    if devices or mod.get_attr("external_mods"):
+    if has_imports:
         raise ValueError("Expected only host functions with launches into the supplied cubin")
-    lowered = LowerCUDAHostLaunch(image)(mod.without_attr("cuda.cubin"))
+    if image is not None:
+        mod = mod.without_attr("cuda.cubin")
+    lowered = LowerCUDAHostLaunch(image)(mod)
     # Kernel argument slots expose their storage type only after launch lowering.
     lowered = tirx.transform.BF16ComputeLegalize()(lowered)
     return tirx.transform.BF16StorageLegalize()(lowered)
