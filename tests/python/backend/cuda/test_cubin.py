@@ -45,17 +45,42 @@ def _wrapper():
         if n > 0:
             T.cuda.launch(
                 "add_one",
+                T.ceildiv(n, threads),
+                threads,
                 (x.data, y.data, T.Cast("int32", n)),
-                T.cuda.LaunchConfig(grid=T.ceildiv(n, threads), block=threads),
             )
 
     return wrapper
 
 
+def test_launch_operands():
+    """Tuple syntax and IR tuples pack the same dynamic operands as call_ffi_kernel."""
+    n = T.dynamic("n", "int32")
+    threads = T.dynamic("threads", "int32")
+    stream = T.dynamic("stream", "handle")
+    grid = (T.ceildiv(n, threads), n)
+    config = T.cuda.LaunchConfig(grid=grid, block=threads, stream=stream, dynamic_smem_bytes=n)
+    expected = tvm_tirx.tirx.op.call_ffi_kernel("run", n, launch=config)
+    for make_tuple in (tuple, tvm_tirx.ir.Tuple):
+        call = T.cuda.launch(
+            "run",
+            make_tuple(grid),
+            make_tuple((threads,)),
+            make_tuple((n,)),
+            stream=stream,
+            dynamic_smem_bytes=n,
+        )
+        tvm_tirx.ir.assert_structural_equal(call, expected)
+    with pytest.raises(TypeError):
+        T.cuda.launch("run", 1, 1, (), stream)
+    with pytest.raises(ValueError, match="one to three"):
+        T.cuda.launch("run", (1, 2, 3, 4), 1, ())
+
+
 def test_cubin_diagnostics():
     for invalid in ("not valid", "x.", ".run", "a.b.run", "1x.run", "x.bad-name"):
         with pytest.raises(ValueError, match="CUDA kernel symbol"):
-            T.cuda.launch(invalid, (), T.cuda.LaunchConfig(grid=1, block=1))
+            T.cuda.launch(invalid, 1, 1, ())
 
     target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100"}, host="cuda_host")
     wrapper = _wrapper()
@@ -87,7 +112,10 @@ def test_cubin_diagnostics():
 
     @T.function
     def unknown():
-        T.cuda.launch("missing.run", (), T.cuda.LaunchConfig(grid=1, block=1))
+        T.cuda.launch("missing.run", 1, 1, ())
+
+    with pytest.raises(ValueError, match=r"missing\.run.*cuda\.cubin"):
+        tvm_tirx.compile(unknown, target=host)
 
     with pytest.raises(ValueError, match=r"Unknown cubin symbol 'missing'.*missing\.run"):
         tvm_tirx.compile(
@@ -103,7 +131,7 @@ def test_cubin_diagnostics():
 
     @T.function
     def mixed(x: T.Tensor((32,), T.int32)):
-        T.cuda.launch("mixed_kernel", (x.data,), T.cuda.LaunchConfig(grid=1, block=32))
+        T.cuda.launch("mixed_kernel", 1, 32, (x.data,))
         with T.launch_thread("threadIdx.x", 32) as i:
             x[i] = i
 
@@ -112,8 +140,18 @@ def test_cubin_diagnostics():
         tvm_tirx.compile(bound_mixed, target=host)
 
     @T.function
+    def requires_workspace(x: T.Tensor((32,), T.int32)):
+        tmp = T.alloc_tensor(ty_args=[T.Tensor((32,), T.int32)])
+        T.cuda.launch("copy", 1, 32, (x.data, tmp.data))
+        T.cuda.launch("copy", 1, 32, (tmp.data, x.data))
+
+    workspace = tvm_tirx.IRModule.from_expr(requires_workspace).with_attr("cuda.cubin", image)
+    with pytest.raises(ValueError, match="preallocated tensor"):
+        tvm_tirx.compile(workspace, target=host)
+
+    @T.function
     def cooperative(x: T.Tensor((1,), T.int32)):
-        T.cuda.launch("fill", (x.data,), T.cuda.LaunchConfig(grid=1, block=1, cooperative=True))
+        T.cuda.launch("fill", 1, 1, (x.data,), cooperative=True)
 
     bound_cooperative = tvm_tirx.IRModule.from_expr(cooperative).with_attr("cuda.cubin", image)
     with pytest.raises(ValueError, match=r"Unsupported direct CUDA launch attributes.*cooperative"):
@@ -133,7 +171,7 @@ def test_cubin_module_metadata(named):
 
         @T.function
         def main():
-            T.cuda.launch(entry, (), T.cuda.LaunchConfig(grid=1, block=1))
+            T.cuda.launch(entry, 1, 1)
 
     assert "Metadata omitted" in Program.script()
     parsed = tvm_tirx.script.from_source(
@@ -161,13 +199,11 @@ def _lower_host(wrapper, images):
 
 
 def test_cubin_symbol_resolution():
-    config = T.cuda.LaunchConfig(grid=1, block=1)
-
     @T.function
     def sequence():
-        T.cuda.launch("a.run", (), config)
-        T.cuda.launch("b.run", (), config)
-        T.cuda.launch("a.run", (), config)
+        T.cuda.launch("a.run", 1, 1)
+        T.cuda.launch("b.run", 1, 1)
+        T.cuda.launch("a.run", 1, 1)
 
     lowered = _lower_host(sequence, {"a": b"first", "b": b"second", "unused": b"third"})
     constants = []
@@ -194,6 +230,8 @@ def test_same_lowered_host_ir_for_c_and_llvm(named):
     )
     assert c.count("#include <cuda.h>") == 1
     assert c.count("static void* __tvm_static_handle") == 1
+    # A zero divisor may appear to work on hardware that does not trap.
+    assert c.index("Invalid CUDA launch dimension") < c.index("% threads")
     suffix = "_one" if named else ""
     assert f"static int32_t __tirx_load_library{suffix}(" in c
     assert "__attribute__((destructor))" in c
@@ -264,6 +302,12 @@ def cubin():
         "  if (i < n) y[i] = x[i] + 1;"
         "}"
         'extern "C" __global__ void ping() {}'
+        'extern "C" __global__ void dimensions(int* out) {'
+        "  if (blockIdx.x || blockIdx.y || blockIdx.z || threadIdx.x || threadIdx.y || threadIdx.z)"
+        "    return;"
+        "  out[0] = gridDim.x; out[1] = gridDim.y; out[2] = gridDim.z;"
+        "  out[3] = blockDim.x; out[4] = blockDim.y; out[5] = blockDim.z;"
+        "}"
         'extern "C" __global__ void write_bits(unsigned short* out, unsigned short x, '
         "                                   unsigned short y) { out[0] = x; out[1] = y; }",
         {"cuda": {"compiler": "nvrtc", "target_format": "cubin"}},
@@ -283,7 +327,7 @@ def _load_object(obj):
 @pytest.mark.gpu
 @pytest.mark.skipif(sys.platform != "linux" or not env.has_cuda(), reason="requires Linux and CUDA")
 @pytest.mark.parametrize("host", ["c", "llvm"])
-def test_compile_cubin(host, cubin, tmp_path):
+def test_compile_cubin(host, cubin, tmp_path, monkeypatch):
     """Use the regular Executable for named calls, JIT, object and shared library export."""
     n = T.dynamic("n", dtype="int32")
 
@@ -294,17 +338,15 @@ def test_compile_cubin(host, cubin, tmp_path):
         @T.function
         def main(x: T.Tensor((n,), T.float32), y: T.Tensor((n,), T.float32)):
             if n > 0:
-                T.cuda.launch(
-                    "add_one",
-                    (x.data, y.data, n),
-                    T.cuda.LaunchConfig(grid=T.ceildiv(n, 64), block=64),
-                )
+                T.cuda.launch("add_one", T.ceildiv(n, 64), 64, (x.data, y.data, n))
 
         @T.function
         def other():
-            T.cuda.launch("ping", (), T.cuda.LaunchConfig(grid=1, block=1))
+            T.cuda.launch("ping", 1, 1, ())
 
     target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
+    monkeypatch.delenv("CXX", raising=False)
+    monkeypatch.setenv("CC", (os.environ.get("CC") or "cc") + " -O2")
     ex = tvm_tirx.compile(Program, target=target)
     assert isinstance(ex, tvm_tirx.codegen.Executable)
     assert Program.get_attr("cuda.cubin") == cubin
@@ -348,7 +390,6 @@ def test_named_cubins(host, cubin, tmp_path):
         ).binary
 
     inc, scale = make_image("+= 1"), make_image("*= 2")
-    config = T.cuda.LaunchConfig(grid=1, block=32)
 
     @I.ir_module
     class Program:
@@ -356,12 +397,12 @@ def test_named_cubins(host, cubin, tmp_path):
 
         @T.function
         def main(x: T.Tensor((32,), T.int32)):
-            T.cuda.launch("inc.run", (x.data,), config)
-            T.cuda.launch("scale.run", (x.data,), config)
+            T.cuda.launch("inc.run", 1, 32, (x.data,))
+            T.cuda.launch("scale.run", 1, 32, (x.data,))
 
         @T.function
         def increment(x: T.Tensor((32,), T.int32)):
-            T.cuda.launch("inc.run", (x.data,), config)
+            T.cuda.launch("inc.run", 1, 32, (x.data,))
 
     ex = tvm_tirx.compile(Program, target=target)
     assert not ex.mod.imports
@@ -402,18 +443,14 @@ def test_standalone_raw_cubin(host_kind, cubin, tmp_path, monkeypatch):
     def wrapper(x: T.Tensor((n,), T.float32), y: T.Tensor((n,), T.float32), threads: T.int32):
         # Two sites with different launch fields for the same cubin entry.
         if n <= threads:
-            T.cuda.launch(
-                "add_one",
-                (x.data, y.data, T.Cast("int32", n)),
-                T.cuda.LaunchConfig(grid=1, block=threads),
-            )
+            T.cuda.launch("add_one", 1, threads, (x.data, y.data, T.Cast("int32", n)))
         else:
             T.cuda.launch(
                 "add_one",
+                T.ceildiv(n, threads),
+                threads,
                 (x.data, y.data, T.Cast("int32", n)),
-                T.cuda.LaunchConfig(
-                    grid=T.ceildiv(n, threads), block=threads, dynamic_smem_bytes=128
-                ),
+                dynamic_smem_bytes=128,
             )
 
     target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host_kind)
@@ -431,6 +468,7 @@ def test_standalone_raw_cubin(host_kind, cubin, tmp_path, monkeypatch):
         monkeypatch.setattr(tvm_tirx.support.nvcc, "_compile_cuda_nvcc", unexpected)
         program = tvm_tirx.IRModule.from_expr(wrapper).with_attr("cuda.cubin", cubin)
         ex = tvm_tirx.compile(program, target=target)
+        assert ex.mod.implements_function("wrapper") and ex.mod.implements_function("main")
         path = tmp_path / "wrapper.o"
         ex.mod.write_to_file(str(path))
         obj = path.read_bytes()
@@ -460,7 +498,9 @@ def test_standalone_raw_cubin(host_kind, cubin, tmp_path, monkeypatch):
             x = tvm_tirx.runtime.tensor(values, dev)
             y = tvm_tirx.runtime.empty(values.shape, "float32", dev)
             with tvm_ffi.use_raw_stream(dev, stream):
-                with pytest.raises(RuntimeError, match=r"cuLaunchKernelEx: .*invalid"):
+                with pytest.raises(ValueError, match="Invalid CUDA launch dimension"):
+                    run(x, y, 0)
+                with pytest.raises(ValueError, match="at most 1024 threads"):
                     run(x, y, 2048)
                 run(x, y, 64)
                 dev.sync(stream)
@@ -502,8 +542,9 @@ def test_standalone_16bit_scalar_arguments(host, cubin):
     def scalar_bits(out: T.Tensor((2,), T.uint16), value: T.float32):
         T.cuda.launch(
             "write_bits",
+            1,
+            1,
             (out.data, T.Cast("float16", value), T.Cast("bfloat16", value)),
-            T.cuda.LaunchConfig(grid=1, block=1),
         )
 
     target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
@@ -513,6 +554,31 @@ def test_standalone_16bit_scalar_arguments(host, cubin):
     out = tvm_tirx.runtime.empty((2,), "uint16", tvm_tirx.cuda(0))
     run(out, 1.5)
     np.testing.assert_array_equal(out.numpy(), [0x3E00, 0x3FC0])
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(sys.platform != "linux" or not env.has_cuda(), reason="requires Linux and CUDA")
+@pytest.mark.parametrize("host", ["c", "llvm"])
+def test_dynamic_tuple_launch(host, cubin):
+    """Read all six dimensions on the GPU and reuse the wrapper after invalid input."""
+
+    @T.function
+    def report(out: T.Tensor((6,), T.int32), n: T.int32, threads: T.int32):
+        T.cuda.launch("dimensions", (T.ceildiv(n, threads), 3, 2), (threads, 2), (out.data,))
+
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
+    program = tvm_tirx.IRModule.from_expr(report).with_attr("cuda.cubin", cubin)
+    ex = tvm_tirx.compile(program, target=target)
+    assert ex.mod.implements_function("main") and ex.jit().implements_function("main")
+    run = ex["main"]
+    out = tvm_tirx.runtime.empty((6,), "int32", tvm_tirx.cuda(0))
+    with pytest.raises(ValueError, match="Invalid CUDA launch dimension"):
+        run(out, 513, 0)
+    with pytest.raises(ValueError, match="at most 1024 threads"):
+        run(out, 513, 513)
+    for threads, grid in ((32, 17), (64, 9), (128, 5)):
+        run(out, 513, threads)
+        np.testing.assert_array_equal(out.numpy(), [grid, 3, 2, threads, 2, 1])
 
 
 @pytest.mark.gpu
@@ -530,9 +596,7 @@ def test_direct_launch_configuration(host, cubin):
         stream: T.handle,
     ):
         T.cuda.launch(
-            "add_one",
-            (x.data, y.data, 1),
-            T.cuda.LaunchConfig(grid=grid, block=1, dynamic_smem_bytes=shared, stream=stream),
+            "add_one", grid, 1, (x.data, y.data, 1), dynamic_smem_bytes=shared, stream=stream
         )
 
     target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
@@ -577,7 +641,7 @@ def test_checked_cuda_call_recovery(host, cubin):
             T.evaluate(
                 T.cuda.driver_call("cuDeviceGet", T.reinterpret(device, ty="handle"), ordinal)
             )
-        T.cuda.launch("add_one", (x.data, y.data, 1), T.cuda.LaunchConfig(grid=1, block=1))
+        T.cuda.launch("add_one", 1, 1, (x.data, y.data, 1))
 
     target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
     program = tvm_tirx.IRModule.from_expr(checked).with_attr("cuda.cubin", cubin)

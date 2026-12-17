@@ -98,18 +98,33 @@ the usual ``tvm_tirx.compile`` entry point.
    n = T.dynamic("n", dtype="int32")
 
    @T.function
-   def wrapper(x: T.Tensor((n,), T.float32), y: T.Tensor((n,), T.float32)):
+   def wrapper(x: T.Tensor((n,), T.float32), y: T.Tensor((n,), T.float32), threads: T.int32):
        if n > 0:
-           T.cuda.launch(
-               "add_one", (x.data, y.data, n),
-               T.cuda.LaunchConfig(grid=T.ceildiv(n, 256), block=256),
-           )
+           T.cuda.launch("add_one", T.ceildiv(n, threads), threads, (x.data, y.data, n))
 
    image = Path("add_one.cubin").read_bytes()
    program = tvm_tirx.IRModule.from_expr(wrapper).with_attr("cuda.cubin", image)
    target = tvm_tirx.target.Target("cuda", host="llvm")
    ex = tvm_tirx.compile(program, target=target)
-   ex["wrapper"](x, y)  # Given CUDA tensors x and y.
+   ex["wrapper"](x, y, 256)  # Given CUDA tensors x and y.
+
+``T.cuda.launch(kernel, grid, block, args)`` accepts a scalar or a tuple
+of one to three integer expressions for each of ``grid`` and ``block``.
+The axes are x, y, z and missing axes default to 1. Here the tensor length
+and the thread count are known only at execution time. They are ordinary
+IR operands. Supply device pointers and scalar arguments in kernel ABI order.
+For a kernel without parameters, omit ``args`` or pass ``()``.
+
+For a 2D kernel, pass tuples and supply optional fields by keyword.
+For example, if ``tile`` takes a pointer, width and height, a host function
+with a stream handle can launch it as follows.
+
+.. code-block:: python
+
+   T.cuda.launch(
+       "tile", (T.ceildiv(width, 16), T.ceildiv(height, 8)), (16, 8),
+       (x.data, width, height), stream=stream, dynamic_smem_bytes=512,
+   )
 
 For a module written in TVMScript, declare the same attribute once for
 all entry points. Both forms leave the input module reusable. The compiler
@@ -125,10 +140,7 @@ loads the image lazily on the first launch.
        @T.function
        def main(x: T.Tensor((n,), T.float32), y: T.Tensor((n,), T.float32)):
            if n > 0:
-               T.cuda.launch(
-                   "add_one", (x.data, y.data, n),
-                   T.cuda.LaunchConfig(grid=T.ceildiv(n, 256), block=256),
-               )
+               T.cuda.launch("add_one", T.ceildiv(n, 256), 256, (x.data, y.data, n))
 
    ex = tvm_tirx.compile(Program, target="cuda")
    ex(x, y)
@@ -147,7 +159,6 @@ The following host function computes ``(x + 1) * 2`` in place.
 .. code-block:: python
 
    images = {"inc": Path("inc.cubin").read_bytes(), "scale": Path("scale.cubin").read_bytes()}
-   config = T.cuda.LaunchConfig(grid=1, block=32)
 
    @I.ir_module
    class Pipeline:
@@ -155,22 +166,23 @@ The following host function computes ``(x + 1) * 2`` in place.
 
        @T.function
        def main(x: T.Tensor((32,), T.int32)):
-           T.cuda.launch("inc.run", (x.data,), config)
-           T.cuda.launch("scale.run", (x.data,), config)
+           T.cuda.launch("inc.run", 1, 32, (x.data,))
+           T.cuda.launch("scale.run", 1, 32, (x.data,))
 
    ex = tvm_tirx.compile(Pipeline, target="cuda")
 
 Both components of ``"inc.run"`` are ASCII C identifiers. Lowering resolves
 ``inc`` at compile time and looks up ``run`` in that library at execution time.
 With one image you can omit the prefix. With multiple images every launch
-must specify one, even when the kernel names differ. Unknown image symbols
-are compile errors. CUDA checks the actual kernel name on first use.
+must specify one, even when the kernel names differ. A qualified launch
+requires a matching entry in ``cuda.cubin`` at compile time. CUDA checks
+the actual kernel name on first use.
 
-On native 64-bit Linux, use a host-only wrapper. Match the order and types of
-pointers and scalar arguments to each kernel's signature. The GPU must
-support each image that executes. Each launch can
-set its own grid, block, stream and dynamic shared memory. An omitted stream
-defaults to the current TVM-FFI stream for the device.
+On native 64-bit Linux, use a host-only wrapper. Pass temporary device
+storage as a preallocated tensor argument. ``T.alloc_tensor`` requires
+TIRx runtime workspace callbacks and is rejected for standalone wrappers.
+The GPU must support each image that executes. An omitted stream defaults
+to the current TVM-FFI stream for the device.
 
 Both ``host="llvm"`` and ``host="c"`` use the same lowering. The generated
 wrapper selects the device, resolves each kernel in the current context,

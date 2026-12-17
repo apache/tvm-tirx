@@ -260,21 +260,30 @@ Stmt LowerLaunch(const CallObj* call, Libraries* libraries) {
         << "Duplicate CUDA launch field " << attrs->launch_fields[i];
   }
   Stmts stmts;
-  Expr params = Parameters(&stmts, args, attrs->num_kernel_args);
-  ffi::Array<PrimExpr> dims;
-  for (std::string group : {"grid", "block"}) {
+  auto dimensions = [&](const std::string& group) {
+    ffi::Array<PrimExpr> values;
     for (char axis : {'x', 'y', 'z'}) {
       std::string key = group + "." + axis;
       TVM_FFI_CHECK(fields.count(key), ValueError) << "Missing CUDA launch dimension " << key;
-      dims.push_back(Dimension(&stmts, group + "_" + axis, fields.at(key)));
+      values.push_back(Dimension(&stmts, group + "_" + axis, fields.at(key)));
       fields.erase(key);
     }
-  }
+    return values;
+  };
+  // A grid expression such as ceildiv(n, threads) can divide by a block extent.
+  // Bound each factor before multiplying, then restore CUlaunchConfig field order.
+  auto block = dimensions("block");
+  const char* limit = "CUDA block must contain at most 1024 threads";
+  for (const auto& extent : block) Require(&stmts, extent <= 1024, limit);
+  Require(&stmts, block[0] * block[1] * block[2] <= 1024, limit);
+  auto dims = dimensions("grid");
+  dims.insert(dims.end(), block.begin(), block.end());
   bool dynamic = fields.count("dynamic_smem_bytes");
   PrimExpr shared = dynamic ? Dimension(&stmts, "shared", fields.at("dynamic_smem_bytes"), true)
                             : PrimExpr(IntImm::Int64(0));
   dims.push_back(shared);
   fields.erase("dynamic_smem_bytes");
+  Expr params = Parameters(&stmts, args, attrs->num_kernel_args);
   auto device = Stack(&stmts, "device", PrimType::Int(32));
   CheckedCall(&stmts, API::kRuntime, "cudaGetDevice", {Handle(device.data())});
   Expr library = GetLibrary(&stmts, init);
@@ -355,6 +364,15 @@ class HostLowerer : public StmtExprMutator {
   UnchangedOr<Expr> Mutate_(const CallObj* call, InplaceMode mode) final {
     TVM_FFI_CHECK(!call->op.same_as(call_ffi_kernel_op()) && !IsChecked(call), ValueError)
         << "A direct CUDA launch or checked call must be used as a statement";
+    // LowerTVMBuiltin would introduce workspace callbacks that a TVM-FFI-only
+    // process cannot initialize. The launcher's own stack storage is independent.
+    static const Op alloc_workspace = Op::Get("tirx.alloc_workspace");
+    static const Op free_workspace = Op::Get("tirx.free_workspace");
+    TVM_FFI_CHECK(!call->op.same_as(alloc_tensor_op()) && !call->op.same_as(alloc_workspace) &&
+                      !call->op.same_as(free_workspace),
+                  ValueError)
+        << "Direct CUDA host objects cannot allocate TIRx workspace. "
+        << "Pass a preallocated tensor as a function argument instead of using T.alloc_tensor";
     return StmtExprMutator::Mutate_(call, mode);
   }
 

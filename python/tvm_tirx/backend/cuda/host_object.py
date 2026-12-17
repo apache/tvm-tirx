@@ -17,7 +17,6 @@
 """Lower explicit host launches into a relocatable Linux host object."""
 
 import os
-import shlex
 import subprocess
 import sys
 import tempfile
@@ -71,9 +70,10 @@ def _emit_cuda_host(mod, host_module, host):
     import tvm_ffi.libinfo
 
     from tvm_tirx import codegen, libinfo
+    from tvm_tirx.support.cc import _compiler_command
     from tvm_tirx.support.nvcc import find_cuda_path
 
-    cc = shlex.split(os.environ.get("CC") or "cc")
+    cc = _compiler_command(os.environ.get("CC") or "cc")
     with tempfile.TemporaryDirectory() as scratch:
         work = Path(scratch)
         if host.kind.name == "c":
@@ -124,10 +124,14 @@ def _emit_cuda_host(mod, host_module, host):
             cwd=work,
             check=True,
         )
-        names = [
-            symbol.removeprefix("__tvm_ffi_")
-            for func in mod.functions.values()
-            if (symbol := func.attrs.get("global_symbol"))
-        ]
-        obj = codegen.load_static_library(str(work / "wrapper.o"), names)
+        names = set()
+        for func in mod.functions.values():
+            symbol = func.attrs.get("global_symbol")
+            if not symbol or func.attrs.get("declaration"):
+                continue
+            names.add(symbol.removeprefix("__tvm_ffi_"))
+            # Both native backends emit an alias for the packed entry point.
+            if func.attrs.get("tirx.is_entry_func"):
+                names.add("main")
+        obj = codegen.load_static_library(str(work / "wrapper.o"), sorted(names))
     return codegen.Executable(obj, fcompile=_link_cuda_host, keep_module_alive=False)
