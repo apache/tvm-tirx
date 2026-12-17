@@ -25,6 +25,8 @@
 
 #include <tvm/tirx/op/memory.h>
 
+#include <cmath>
+
 namespace tvm {
 namespace tirx {
 using namespace tvm::prim;
@@ -39,6 +41,53 @@ PrimType GetStorageUIntDType(PrimType dtype) {
   }
   return PrimType::UInt(dtype.bits(), dtype.lanes());
 }
+
+namespace {
+
+PrimExpr DecodeFiniteFP8(PrimExpr raw, const FloatConfig& fp, PrimType target) {
+  // Widen before shifting so C integer promotions cannot leak the sign into the exponent.
+  PrimType u32 = raw.ty().WithBits(32);
+  PrimType f32 = u32.WithCode(kDLFloat);
+  PrimExpr bits = cast(raw, u32);
+  PrimExpr magnitude = bits & 0x7f;
+  PrimExpr sign = (bits & 0x80) << 24;
+  PrimExpr normal = (magnitude << (23 - fp.mantissa)) + ((127 - fp.bias) << 23);
+  PrimExpr subnormal =
+      cast(magnitude, f32) * MakeConst(f32, std::ldexp(1.0, 1 - fp.bias - fp.mantissa));
+  PrimExpr value = Select(magnitude < (1 << fp.mantissa), ReinterpretAsUInt(subnormal), normal);
+  PrimExpr nan =
+      fp.nan_style == FloatConfig::NaNStyle::kNegativeZero ? bits == 0x80 : magnitude == 0x7f;
+  return cast(tirx::reinterpret(f32, Select(nan, MakeConst(u32, 0x7fc00000), value | sign)),
+              target);
+}
+
+PrimExpr EncodeFiniteFP8(PrimExpr input, const FloatConfig& fp, PrimType target) {
+  PrimType f32 = input.ty().WithBits(32);
+  PrimExpr bits = ReinterpretAsUInt(cast(input, f32));
+  PrimType u32 = bits.ty();
+  PrimExpr sign = (bits >> 24) & 0x80;
+  PrimExpr magnitude = bits & 0x7fffffff;
+  int shift = 23 - fp.mantissa;
+  PrimExpr rounded = magnitude + ((1 << (shift - 1)) - 1) + ((magnitude >> shift) & 1);
+  PrimExpr normal = (rounded >> shift) - ((127 - fp.bias) << fp.mantissa);
+  // At this offset one float32 ULP is one FP8 subnormal step. The addition
+  // rounds to nearest even, including carry into the smallest normal.
+  PrimExpr offset = MakeConst(f32, std::ldexp(1.0, 1 - fp.bias + shift));
+  PrimExpr subnormal =
+      ReinterpretAsUInt(tirx::reinterpret(f32, magnitude) + offset) - ReinterpretAsUInt(offset);
+  PrimExpr value = Select(magnitude < ((128 - fp.bias) << 23), subnormal, normal);
+  PrimExpr result = value | sign;
+  if (fp.nan_style == FloatConfig::NaNStyle::kNegativeZero) {
+    // Both zeros map to 0. Overflow, infinities and NaNs map to the sole NaN.
+    result = Select(value == 0, value, result);
+    result = Select(value >= 0x80, MakeConst(u32, 0x80), result);
+  } else {
+    result = Select(value >= 0x7f, MakeConst(u32, 0x7f), value) | sign;
+  }
+  return tirx::reinterpret(target, cast(result, GetStorageUIntDType(target)));
+}
+
+}  // namespace
 
 PrimExpr DTypeConversion(PrimExpr src_value, PrimType tgt_dtype, RoundingMode round_mode) {
   PrimType src_dtype = src_value.ty();
@@ -59,6 +108,15 @@ PrimExpr DTypeConversion(PrimExpr src_value, PrimType tgt_dtype, RoundingMode ro
   TVM_FFI_ICHECK(is_floating_point(src_dtype) && is_floating_point(tgt_dtype));
   FloatConfig src_fp = FloatConfig::FromDataType(src_dtype),
               tgt_fp = FloatConfig::FromDataType(tgt_dtype);
+  if (src_dtype.MatchesCode(kDLFloat8_e4m3fn, kDLFloat8_e4m3fnuz, kDLFloat8_e5m2fnuz) &&
+      tgt_dtype.code() == kDLFloat) {
+    return DecodeFiniteFP8(ReinterpretAsUInt(src_value), src_fp, tgt_dtype);
+  }
+  if (tgt_dtype.MatchesCode(kDLFloat8_e4m3fn, kDLFloat8_e4m3fnuz, kDLFloat8_e5m2fnuz) &&
+      src_dtype.code() == kDLFloat && src_dtype.bits() <= 32) {
+    TVM_FFI_ICHECK(round_mode == RoundingMode::kHalfToEven);
+    return EncodeFiniteFP8(src_value, tgt_fp, tgt_dtype);
+  }
   int exponent_delta = tgt_fp.exponent - src_fp.exponent;
   int bias_delta = tgt_fp.bias - src_fp.bias;
   int mantissa_delta = tgt_fp.mantissa - src_fp.mantissa;

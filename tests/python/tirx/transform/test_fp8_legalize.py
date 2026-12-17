@@ -73,32 +73,15 @@ def get_after_compute_legalize(dtype: str, promote_dtype: str):
 
 def promote_uint8(f8_dtype: str, promote_dtype: str, v):
     if f8_dtype == "float8_e4m3fn":
-        if promote_dtype == "float16":
-            mantissa = T.bitwise_and(
-                T.shift_left(T.Cast("uint16", v), T.uint16(7)), T.uint16(0x3FF)
-            )
-            exponent = T.shift_left(
-                T.Cast(
-                    "uint16",
-                    T.shift_right(T.shift_left(v, T.uint8(1)), T.uint8(4)) + T.uint8(8),
-                ),
-                T.uint16(10),
-            )
-            sign = T.shift_left(T.Cast("uint16", T.shift_right(v, T.uint8(7))), T.uint16(15))
-            return T.reinterpret(T.bitwise_or(T.bitwise_or(mantissa, exponent), sign), ty="float16")
-        else:  # promote_dtype == "float32"
-            mantissa = T.bitwise_and(
-                T.shift_left(T.Cast("uint32", v), T.uint32(20)), T.uint32(0x7FFFFF)
-            )
-            exponent = T.shift_left(
-                T.Cast(
-                    "uint32",
-                    T.shift_right(T.shift_left(v, T.uint8(1)), T.uint8(4)) + T.uint8(120),
-                ),
-                T.uint32(23),
-            )
-            sign = T.shift_left(T.Cast("uint32", T.shift_right(v, T.uint8(7))), T.uint32(31))
-            return T.reinterpret(T.bitwise_or(T.bitwise_or(mantissa, exponent), sign), ty="float32")
+        bits = T.Cast("uint32", v)
+        magnitude = bits & T.uint32(0x7F)
+        sign = (bits & T.uint32(0x80)) << T.uint32(24)
+        normal = (magnitude << T.uint32(20)) + T.uint32(120 << 23)
+        subnormal = T.Cast("float32", magnitude) * T.float32(2.0**-9)
+        value = T.Select(magnitude < T.uint32(8), T.reinterpret(subnormal, ty="uint32"), normal)
+        decoded = T.Select(magnitude == T.uint32(0x7F), T.uint32(0x7FC00000), value | sign)
+        result = T.reinterpret(decoded, ty="float32")
+        return T.Cast("float16", result) if promote_dtype == "float16" else result
     else:  # f8_dtype == "float8_e5m2"
         if promote_dtype == "float16":
             return T.reinterpret(T.shift_left(T.Cast("uint16", v), T.uint16(8)), ty="float16")
@@ -119,44 +102,18 @@ def promote_uint8(f8_dtype: str, promote_dtype: str, v):
 
 def cast_to_uint8(f8_dtype: str, promote_dtype: str, v):
     if f8_dtype == "float8_e4m3fn":
-        if promote_dtype == "float16":
-            uint16_v = T.reinterpret(v, ty="uint16")
-            rounding_bias = T.bitwise_and(
-                T.shift_right(uint16_v, T.uint16(7)),
-                T.uint16(1),
-            ) + T.uint16(0x3F)
-            uint16_v = uint16_v + rounding_bias
-            mantissa = T.bitwise_and(
-                T.Cast("uint8", T.shift_right(uint16_v, T.uint8(7))), T.uint8(0x7)
-            )
-            exponent_before_delta = T.shift_right(T.shift_left(uint16_v, T.uint16(1)), T.uint16(11))
-            round_to_zero = exponent_before_delta < T.uint16(8)
-            exponent = T.shift_left(
-                T.Cast("uint8", exponent_before_delta - T.uint16(8)),
-                T.uint8(3),
-            )
-            sign = T.shift_left(T.Cast("uint8", T.shift_right(uint16_v, T.uint16(15))), T.uint8(7))
-            return T.if_then_else(
-                round_to_zero, T.uint8(0), T.bitwise_or(T.bitwise_or(mantissa, exponent), sign)
-            )
-        else:  # promote_dtype == "float32"
-            uint32_v = T.reinterpret(v, ty="uint32")
-            rounding_bias = T.bitwise_and(
-                T.shift_right(uint32_v, T.uint32(20)), T.uint32(1)
-            ) + T.uint32(0x7FFFF)
-            uint32_v = uint32_v + rounding_bias
-            mantissa = T.bitwise_and(
-                T.Cast("uint8", T.shift_right(uint32_v, T.uint8(20))), T.uint8(0x7)
-            )
-            exponent_before_delta = T.shift_right(T.shift_left(uint32_v, T.uint32(1)), T.uint32(24))
-            round_to_zero = exponent_before_delta < T.uint32(120)
-            exponent = T.shift_left(
-                T.Cast("uint8", exponent_before_delta - T.uint32(120)), T.uint8(3)
-            )
-            sign = T.shift_left(T.Cast("uint8", T.shift_right(uint32_v, T.uint32(31))), T.uint8(7))
-            return T.if_then_else(
-                round_to_zero, T.uint8(0), T.bitwise_or(T.bitwise_or(mantissa, exponent), sign)
-            )
+        x = T.Cast("float32", v) if promote_dtype == "float16" else v
+        bits = T.reinterpret(x, ty="uint32")
+        magnitude = bits & T.uint32(0x7FFFFFFF)
+        sign = (bits >> T.uint32(24)) & T.uint32(0x80)
+        rounded = magnitude + T.uint32(0x7FFFF) + ((magnitude >> T.uint32(20)) & T.uint32(1))
+        normal = (rounded >> T.uint32(20)) - T.uint32(120 << 3)
+        offset = T.float32(2.0**14)
+        subnormal = T.reinterpret(
+            T.reinterpret(magnitude, ty="float32") + offset, ty="uint32"
+        ) - T.reinterpret(offset, ty="uint32")
+        value = T.Select(magnitude < T.uint32(121 << 23), subnormal, normal)
+        return T.Cast("uint8", T.Select(value >= T.uint32(127), T.uint32(127), value) | sign)
     else:  # f8_dtype == "float8_e5m2"
         if promote_dtype == "float16":
             uint16_v = T.reinterpret(v, ty="uint16")
