@@ -56,6 +56,8 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       // Qualcomm OpenCL runtimes may crash when the number of kernel arguments is too large.
       .def_option<int64_t>("max_function_args", refl::DefaultValue(128))
       .def_option<int64_t>("image_base_address_alignment", refl::DefaultValue(64))
+      .def_option<bool>("supports_qcom_cooperative_matrix")
+      .def_option<bool>("supports_float16")
       .set_default_keys({"opencl", "gpu"});
   tvm::codegen::intrin::RegisterOpenCLIntrinRules();
   tvm::codegen::RegisterOpenCLCodegen();

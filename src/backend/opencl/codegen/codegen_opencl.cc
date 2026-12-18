@@ -29,6 +29,7 @@
 #include <tvm/runtime/memory_scope.h>
 #include <tvm/support/gpu_thread_tag.h>
 #include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/op/region.h>
 
 #include <cmath>
 #include <string>
@@ -124,14 +125,55 @@ class InferTextureAccess : public StmtExprVisitor {
   std::unordered_map<const VarObj*, const VarObj*> buffer_data_map_;
 };
 
-CodeGenOpenCL::CodeGenOpenCL() {
+CodeGenOpenCL::CodeGenOpenCL(Target target)
+    : supports_qcom_cooperative_matrix_(
+          target->GetAttr<bool>("supports_qcom_cooperative_matrix").value_or(false)) {
   // Set OpenCL specific restrict keyword
   restrict_keyword_ = "restrict";
+}
+
+void CodeGenOpenCL::DeclareFunction(const GlobalVar& gvar, const Function& func) {
+  if (!RegisterFunctionName(gvar, func)) return;
+  if (func->GetAttr(tvm::attr::kDeclaration).value_or(false)) {
+    InitFuncState(func);
+    PrintFunctionSignature(GetFunctionName(gvar), func, fwd_decl_stream);
+    fwd_decl_stream << ";\n";
+  }
+}
+
+void CodeGenOpenCL::AddFunction(const GlobalVar& gvar, const Function& func) {
+  DeclareFunction(gvar, func);
+  if (func->GetAttr(tvm::attr::kDeclaration).value_or(false)) return;
+  InitFuncState(func);
+  std::ostringstream parameters;
+  PrintFunctionParameters(func, parameters);
+
+  std::ostringstream previous_functions;
+  stream.swap(previous_functions);
+  stream << " {\n";
+  PreFunctionBody(func);
+  int func_scope = BeginScope();
+  PrintStmt(func->body);
+  EndScope(func_scope);
+  PrintIndent();
+  stream << "}\n\n";
+  std::string body = stream.str();
+  stream.swap(previous_functions);
+
+  std::ostringstream signature;
+  PrintFuncPrefix(signature);
+  PrintType(func->ret_type, signature);
+  PrintExtraAttrs(func, signature);
+  signature << " " << GetFunctionName(gvar) << parameters.str();
+  fwd_decl_stream << signature.str() << ";\n";
+  stream << signature.str() << body;
 }
 
 void CodeGenOpenCL::InitFuncState(const Function& f) {
   CodeGenC::InitFuncState(f);
   texture_access_qualifiers_.clear();
+  fragments_.clear();
+  enable_qcom_cooperative_matrix_ = false;
   if (!f->GetAttr(tvm::attr::kDeclaration).value_or(false)) {
     this->SetTextureScope(ffi::make_object<InferTextureAccess>()->Infer(f->body));
   }
@@ -149,6 +191,13 @@ void CodeGenOpenCL::InitFuncState(const Function& f) {
 }
 
 void CodeGenOpenCL::PrintFuncPrefix(std::ostream& os) { os << "__kernel "; }
+
+void CodeGenOpenCL::PrintExtraAttrs(const Function& f, std::ostream& os) {
+  if (f->GetAttr(tvm::attr::kDeclaration).value_or(false)) return;
+  if (enable_qcom_cooperative_matrix_) {
+    os << " __attribute__((qcom_reqd_sub_group_size(\"full\")))";
+  }
+}
 
 void CodeGenOpenCL::PreFunctionBody(const Function& f) {
   for (Var arg : f->params) {
@@ -183,6 +232,17 @@ std::string CodeGenOpenCL::Finish() {
                    "#error \"Double precision floating point not supported"
                    " by OpenCL implementation on your device.\" \n"
                    "#endif\n\n";
+  }
+
+  if (enable_qcom_cooperative_matrix_) {
+    decl_stream
+        << "#pragma OPENCL EXTENSION cl_qcom_reqd_sub_group_size : enable\n"
+           "#ifdef cl_qcom_kernel_cooperative_matrix\n"
+           "#pragma OPENCL EXTENSION cl_qcom_kernel_cooperative_matrix : enable\n"
+           "#endif\n"
+           "#ifdef cl_qcom_kernel_cooperative_matrix_conversion\n"
+           "#pragma OPENCL EXTENSION cl_qcom_kernel_cooperative_matrix_conversion : enable\n"
+           "#endif\n\n";
   }
 
   // Enable atomic_add used by get_valid_counts. Only needed for OpenCL < 1.1.
@@ -228,10 +288,8 @@ std::string CodeGenOpenCL::Finish() {
                 << "#define READ_IMAGEF(image, sampler, coord) "
                 << "read_imagef(image, sampler, coord)\n"
                 << "#else\n"
-                << "#define READ_IMAGEH(image, sampler, coord) "
-                << "read_imageh(image, coord)\n"
-                << "#define READ_IMAGEF(image, sampler, coord) "
-                << "read_imagef(image, coord)\n"
+                << "#define READ_IMAGEH(image, sampler, coord) " << "read_imageh(image, coord)\n"
+                << "#define READ_IMAGEF(image, sampler, coord) " << "read_imagef(image, coord)\n"
                 << "#endif\n"
                 << "#endif\n\n";
   }
@@ -379,11 +437,17 @@ void CodeGenOpenCL::PrintVecElemLoadExpr(const PrimType& t, int i, const std::st
                                          std::ostream& os) {  // NOLINT(*)
   int lanes = t.lanes();
   TVM_FFI_ICHECK_GT(lanes, 1);
-  if (t.bits() == 8 && (t.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt))) {
-    if (i != 0) {
+  if (t.bits() == 8 && t.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
+      (lanes == 2 || lanes == 4)) {
+    if (i == 0) {
+      os << "as_";
+      PrintType(t, os);
+      os << "((" << (lanes == 2 ? "ushort" : "uint") << ")(";
+    } else {
       os << "|";
     }
-    os << "((0x000000ff << " << i * 8 << ") & (" << value << " << " << i * 8 << "))";
+    os << "((0x000000ffu << " << i * 8 << ") & ((uint)(" << value << ") << " << i * 8 << "))";
+    if (i == lanes - 1) os << "))";
     return;
   }
   if (i == 0) {
@@ -486,11 +550,218 @@ void CodeGenOpenCL::DispatchAllocTensor(const BindObj* op, const CallObj* buffer
     constant_size *= dim_imm->value.as<size_t>().value();
   }
   allocation_size_.insert({buffer.get(), constant_size * PrimType(dtype).lanes()});
+  const auto& scope = buffer->ty.as_or_throw<TensorType>()->scope;
+  const std::string scope_name = scope.name();
+  if (scope_name.rfind("wmma.", 0) == 0) {
+    TVM_FFI_CHECK(supports_qcom_cooperative_matrix_, ValueError)
+        << "Target does not support QCOM cooperative matrices";
+    TVM_FFI_CHECK(scope_name == "wmma.matrix_a" || scope_name == "wmma.matrix_b" ||
+                      scope_name == "wmma.accumulator",
+                  ValueError)
+        << "Unsupported QCOM cooperative matrix scope " << scope_name;
+    auto annotations = buffer_call->attrs.as_or_throw<DictAttrs>();
+    auto shape_attr = annotations->dict.Get("fragment_shape");
+    TVM_FFI_CHECK(shape_attr.has_value(), ValueError) << "Missing fragment_shape annotation";
+    std::istringstream shape_stream(shape_attr.value().as_or_throw<ffi::String>());
+    FragmentInfo info{};
+    char comma1, comma2;
+    TVM_FFI_CHECK((shape_stream >> info.m >> comma1 >> info.n >> comma2 >> info.k) &&
+                      comma1 == ',' && comma2 == ',' && (shape_stream >> std::ws).eof() &&
+                      info.m > 0 && info.n > 0 && info.k > 0,
+                  ValueError)
+        << "fragment_shape must contain three positive dimensions: m, n, k";
+    int rows = scope_name == "wmma.matrix_b" ? info.k : info.m;
+    int cols = scope_name == "wmma.matrix_a" ? info.k : info.n;
+    PrimType element_type(dtype);
+    TVM_FFI_CHECK(element_type.lanes() == 1 &&
+                      ((element_type.MatchesCode(DLDataTypeCode::kDLFloat) &&
+                        (element_type.bits() == 16 || element_type.bits() == 32)) ||
+                       (element_type.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
+                        element_type.bits() == (scope_name == "wmma.accumulator" ? 32 : 8))),
+                  ValueError)
+        << "QCOM cooperative matrices require FP16/FP32 or 8-bit inputs and 32-bit accumulators";
+    TVM_FFI_CHECK(constant_size == static_cast<size_t>(rows) * cols, ValueError)
+        << "OpenCL cooperative matrix allocation must contain exactly one fragment";
+    fragments_[buffer.get()] = info;
+    enable_qcom_cooperative_matrix_ = true;
+    alloc_storage_scope_[buffer.get()] = scope;
+    PrintIndent();
+    PrintType(element_type, stream);
+    stream << " __attribute__((qcom_coop_mat(CLK_COOPERATIVE_MATRIX_SCOPE_SUBGROUP_QCOM, " << rows
+           << ", " << cols << ", CLK_COOPERATIVE_MATRIX_"
+           << (scope_name == "wmma.matrix_a"   ? "A"
+               : scope_name == "wmma.matrix_b" ? "B"
+                                               : "ACCUMULATOR")
+           << "_QCOM))) " << AllocVarID(buffer.get()) << ";\n";
+    RegisterHandleType(buffer.get(), element_type);
+    return;
+  }
   CodeGenC::DispatchAllocTensor(op, buffer_call);
 }
 
+const VarObj* CodeGenOpenCL::GetFragment(const Expr& expr) {
+  const auto* var = TryUnwrapTextureVar(expr);
+  TVM_FFI_CHECK(var && fragments_.count(var), ValueError)
+      << "Cooperative matrix operand must refer to an allocated fragment";
+  return var;
+}
+
+void CodeGenOpenCL::CheckFragmentShape(const VarObj* fragment, const CallObj* call) {
+  const auto& info = fragments_.at(fragment);
+  for (int i = 1; i <= 3; ++i) {
+    const auto* dim = call->args[i].as<IntImmObj>();
+    TVM_FFI_CHECK(dim && dim->value == (i == 1   ? info.m
+                                        : i == 2 ? info.n
+                                                 : info.k),
+                  ValueError)
+        << "Cooperative matrix call shape does not match fragment_shape";
+  }
+}
+
+void CodeGenOpenCL::PrintFragment(const Expr& expr, const Expr& index, std::ostream& os) {
+  const auto* immediate = index.as<IntImmObj>();
+  TVM_FFI_CHECK(immediate && immediate->value == 0, ValueError)
+      << "OpenCL cooperative matrices require fragment index zero";
+  os << GetVarID(GetFragment(expr));
+}
+
 void CodeGenOpenCL::Dispatch_(const CallObj* op, std::ostream& os) {
-  if (op->op.same_as(tirx::address_of_op())) {
+  const std::string op_name = op->op.as<OpObj>() ? op->op.as<OpObj>()->name : "";
+  if (op_name == "tirx.gpu_fill_fragment" || op_name == "tirx.gpu_load_matrix_sync" ||
+      op_name == "tirx.gpu_store_matrix_sync") {
+    const bool fill = op_name == "tirx.gpu_fill_fragment";
+    const bool store = op_name == "tirx.gpu_store_matrix_sync";
+    TVM_FFI_ICHECK_EQ(op->args.size(), fill ? 6U : 8U);
+    const auto* fragment = GetFragment(op->args[0]);
+    CheckFragmentShape(fragment, op);
+    if (!store) {
+      PrintFragment(op->args[0], op->args[4], os);
+      os << " = qcom_coop_mat_" << (fill ? "init(" : "load(");
+    } else {
+      os << "qcom_coop_mat_store(";
+    }
+    if (fill) {
+      PrimType component = fragment->ty.as_or_throw<TensorType>()->dtype;
+      const auto* value_type = op->args[5]->ty.as<PrimTypeObj>();
+      TVM_FFI_CHECK(value_type && value_type->dtype.lanes == 1, ValueError)
+          << "Cooperative matrix initializer must be scalar";
+      if (component.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt)) {
+        if (const auto* value = op->args[5].as<IntImmObj>()) {
+          const auto integer = value->value.as<int64_t>();
+          bool signed_type = component.MatchesCode(DLDataTypeCode::kDLInt);
+          int bits = component.bits();
+          int64_t minimum = signed_type ? -(int64_t{1} << (bits - 1)) : 0;
+          int64_t maximum = (int64_t{1} << (signed_type ? bits - 1 : bits)) - 1;
+          TVM_FFI_CHECK(integer && *integer >= minimum && *integer <= maximum, ValueError)
+              << "Cooperative matrix initializer is outside its component type range";
+        } else {
+          TVM_FFI_CHECK(PrimType(value_type->dtype) == component, ValueError)
+              << "Integer cooperative matrix initializer must match its component type";
+        }
+      }
+      os << CastFromTo(PrintExpr(op->args[5]), PrimType(value_type->dtype), component);
+    } else {
+      PrintExpr(op->args[5], os);
+    }
+    if (store) {
+      os << ", ";
+      PrintFragment(op->args[0], op->args[4], os);
+    }
+    if (!fill) {
+      const auto* layout = op->args[7].as<StringImmObj>();
+      TVM_FFI_CHECK(layout && (layout->value == "row_major" || layout->value == "col_major"),
+                    ValueError)
+          << "Cooperative matrix layout must be row_major or col_major";
+      os << ", CLK_COOPERATIVE_MATRIX_LAYOUT_" << (layout->value == "row_major" ? "ROW" : "COLUMN")
+         << "_MAJOR_QCOM, (int)(";
+      // The current QCOM compiler requires a 32-bit stride despite the draft's size_t signature.
+      const auto* stride = op->args[6].as<IntImmObj>();
+      TVM_FFI_CHECK(stride && stride->value > 0 && stride->value <= INT32_MAX, ValueError)
+          << "OpenCL cooperative matrix stride must be a positive 32-bit constant";
+      PrintExpr(op->args[6], os);
+      os << ")";
+    }
+    os << ")";
+  } else if (op_name == "tirx.gpu_mma_sync") {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 8U);
+    const VarObj* vars[4];
+    for (int i = 0; i < 4; ++i) vars[i] = GetFragment(op->args[i * 2]);
+    auto dtype = [](const VarObj* var) { return var->ty.as_or_throw<TensorType>()->dtype; };
+    auto a_type = dtype(vars[1]);
+    auto c_type = dtype(vars[3]);
+    bool floating =
+        a_type.MatchesCode(DLDataTypeCode::kDLFloat) &&
+        (a_type == c_type || (a_type == PrimType::Float(16) && c_type == PrimType::Float(32)));
+    bool integer =
+        a_type.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) && a_type.bits() == 8 &&
+        c_type.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) && c_type.bits() == 32;
+    TVM_FFI_CHECK(a_type == dtype(vars[2]) && c_type == dtype(vars[0]) && (floating || integer),
+                  ValueError)
+        << "Unsupported QCOM cooperative matrix multiply type profile";
+    for (int i = 0; i < 4; ++i) {
+      const auto& info = fragments_.at(vars[i]);
+      const auto& expected = fragments_.at(vars[0]);
+      auto scope = vars[i]->ty.as_or_throw<TensorType>()->scope.name();
+      TVM_FFI_CHECK(info.m == expected.m && info.n == expected.n && info.k == expected.k &&
+                        scope == (i == 1   ? "wmma.matrix_a"
+                                  : i == 2 ? "wmma.matrix_b"
+                                           : "wmma.accumulator"),
+                    ValueError)
+          << "Cooperative matrix multiply requires matching shapes and A/B/accumulator roles";
+    }
+    uint32_t mask = 0;
+    if (dtype(vars[1]).MatchesCode(DLDataTypeCode::kDLInt)) mask |= 0x10u;
+    if (dtype(vars[2]).MatchesCode(DLDataTypeCode::kDLInt)) mask |= 0x20u;
+    if (dtype(vars[3]).MatchesCode(DLDataTypeCode::kDLInt)) mask |= 0x40u;
+    if (dtype(vars[0]).MatchesCode(DLDataTypeCode::kDLInt)) mask |= 0x80u;
+    PrintFragment(op->args[0], op->args[1], os);
+    os << " = qcom_coop_mat_mulAdd(";
+    for (int i = 1; i < 4; ++i) {
+      if (i != 1) os << ", ";
+      PrintFragment(op->args[i * 2], op->args[i * 2 + 1], os);
+    }
+    os << ", " << mask << "u)";
+  } else if (op_name == "tirx.gpu_construct_coopmat_qcom" ||
+             op_name == "tirx.gpu_deconstruct_coopmat_qcom") {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 5U);
+    const auto* fragment = GetFragment(op->args[0]);
+    CheckFragmentShape(fragment, op);
+    const auto* array = TryUnwrapTextureVar(op->args[4]);
+    const auto* array_type = array ? array->ty.as<TensorTypeObj>() : nullptr;
+    auto fragment_type = fragment->ty.as_or_throw<TensorType>();
+    TVM_FFI_CHECK(array_type && array_type->shape.size() == 1 &&
+                      array_type->scope == runtime::MemoryScope::Get("local") &&
+                      allocation_size_.count(array),
+                  ValueError)
+        << "QCOM conversion requires an allocated flat local tensor";
+    auto scalar_type = array_type->dtype.WithLanes(1);
+    TVM_FFI_CHECK(scalar_type == fragment_type->dtype, ValueError)
+        << "QCOM conversion requires matching floating-point or integer array and fragment types";
+    TVM_FFI_CHECK(array_type->dtype.lanes() != 3, ValueError)
+        << "QCOM conversion does not support padded three-lane vectors";
+    const auto& info = fragments_.at(fragment);
+    auto scope = fragment_type->scope.name();
+    int length = scope == "wmma.accumulator" ? info.n : info.k;
+    // The shipping qcom_reqd_sub_group_size("full") contract uses 64 lanes.
+    TVM_FFI_CHECK((scope == "wmma.matrix_b" ? info.n : info.m) <= 64 &&
+                      (scope != "wmma.accumulator" || info.n <= 64),
+                  ValueError)
+        << "QCOM conversion requires the 64-lane subgroup to cover matrix dimensions";
+    TVM_FFI_CHECK(scope == "wmma.accumulator" || length == 256 / scalar_type.bits(), ValueError)
+        << "QCOM matrix A/B conversion requires K=256/component bits";
+    TVM_FFI_CHECK(length % array_type->dtype.lanes() == 0 &&
+                      allocation_size_.at(array) >= static_cast<size_t>(length),
+                  ValueError)
+        << "QCOM conversion local array is too small or has incompatible vector width";
+    const bool construct = op_name == "tirx.gpu_construct_coopmat_qcom";
+    if (construct) os << GetVarID(fragment) << " = ";
+    os << (construct ? "qcom_coop_mat_init(" : "qcom_coop_mat_extract_array(");
+    os << "(";
+    PrintType(scalar_type, os);
+    os << "*)" << GetVarID(array);
+    if (!construct) os << ", " << GetVarID(fragment);
+    os << ")";
+  } else if (op->op.same_as(tirx::address_of_op())) {
     // Overload tvm_address_of to add storage scope (e.g. __global).
     const TensorLoadObj* load = op->args[0].as<TensorLoadObj>();
     TVM_FFI_ICHECK(op->args.size() == 1 && load);
@@ -790,11 +1061,8 @@ ffi::Module BuildOpenCL(IRModule mod, Target target) {
   const auto fpostproc = tvm::ffi::Function::GetGlobal("tvm_callback_opencl_postproc");
   for (auto [gvar, function] : functions) {
     code << "// Function: " << gvar->name_hint << std::endl;
-    CodeGenOpenCL cg;
+    CodeGenOpenCL cg(target);
     cg.Init(output_ssa);
-    for (auto [other_gvar, other_function] : functions) {
-      cg.DeclareFunction(other_gvar, other_function);
-    }
     cg.AddFunction(gvar, function);
     std::string fsource = cg.Finish();
     if (fpostproc) {

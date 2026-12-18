@@ -33,6 +33,8 @@ def _detect_target_from_device(dev):
             "max_shared_memory_per_block": dev.max_shared_memory_per_block,
             "max_threads_per_block": dev.max_threads_per_block,
             "thread_warp_size": dev.warp_size,
+            "supports_float16": dev.get_attr("supports_float16"),
+            "supports_qcom_cooperative_matrix": dev.get_attr("supports_qcom_cooperative_matrix"),
         }
     )
 
