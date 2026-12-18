@@ -46,6 +46,11 @@ namespace tvm {
 namespace sym {
 
 namespace {
+// Check that a*x + b is an integer multiple of c*x + d, including the offset.
+bool IsExactAffineMultiple(const IntImm& a, const IntImm& b, const IntImm& c, const IntImm& d) {
+  return c->value > 0 && a->value % c->value == 0 && a->value * d->value == b->value * c->value;
+}
+
 TVM_FFI_INLINE bool IsVectorExpr(const ExprObj* expr) {
   PrimType ty = expr->ty.as_or_throw<PrimType>();
   return ty.IsScalableVector() || ty.IsFixedLengthVector();
@@ -874,7 +879,7 @@ UnchangedOr<PrimExpr> RewriteSimplifier::Impl::Mutate_(const prim::FloorDivObj* 
   // Pattern var to match any expression
   PVar<PrimExpr> x, y, z, b1;
   // Pattern var match IntImm
-  PVar<IntImm> c1, c2, c3;
+  PVar<IntImm> c1, c2, c3, c4;
   // Pattern var for lanes in broadcast and ramp
   PVar<PrimExpr> lanes;
 
@@ -991,6 +996,13 @@ UnchangedOr<PrimExpr> RewriteSimplifier::Impl::Mutate_(const prim::FloorDivObj* 
             CanProveGreaterEqual(x.Eval(), -(c1.Eval()->value % c2.Eval()->value)) &&
             CanProveLess(x.Eval(), c2.Eval()->value - (c1.Eval()->value % c2.Eval()->value)));
 
+    // A fused extent may keep its affine factor while the stride is distributed.
+    TVM_TRY_REWRITE_IF(
+        floordiv(x * (y + c1) * c2, y * c2 + c3), x,
+        c2.Eval()->value > 0 && c1.Eval()->value * c2.Eval()->value == c3.Eval()->value);
+    TVM_TRY_REWRITE_IF(floordiv(x * c1 + c2, x * c3 + c4), floordiv(c1, c3),
+                       IsExactAffineMultiple(c1.Eval(), c2.Eval(), c3.Eval(), c4.Eval()));
+
     TVM_TRY_REWRITE_IF(floordiv(x * c1, x * c2), floordiv(c1, c2), c2.Eval()->value > 0);
 
     TVM_TRY_REWRITE_IF(MatchesOneOf(floordiv(x + y, x), floordiv(y + x, x)), floordiv(y, x) + 1,
@@ -1077,7 +1089,7 @@ UnchangedOr<PrimExpr> RewriteSimplifier::Impl::Mutate_(const prim::FloorModObj* 
   // Pattern var to match any expression
   PVar<PrimExpr> x, y, z, b1;
   // Pattern var match IntImm
-  PVar<IntImm> c1, c2, c3;
+  PVar<IntImm> c1, c2, c3, c4;
   // Pattern var for lanes in broadcast and ramp
   PVar<PrimExpr> lanes;
 
@@ -1141,6 +1153,13 @@ UnchangedOr<PrimExpr> RewriteSimplifier::Impl::Mutate_(const prim::FloorModObj* 
 
     TVM_TRY_REWRITE_IF(floormod(x + y * c1, c2), floormod(x + y * floormod(c1, c2), c2),
                        c2.Eval()->value > 0 && c1.Eval()->value % c2.Eval()->value == 0);
+
+    // Match the exact affine multiples handled by floordiv above.
+    TVM_TRY_REWRITE_IF(
+        floormod(x * (y + c1) * c2, y * c2 + c3), ZeroWithTypeLike(x),
+        c2.Eval()->value > 0 && c1.Eval()->value * c2.Eval()->value == c3.Eval()->value);
+    TVM_TRY_REWRITE_IF(floormod(x * c1 + c2, x * c3 + c4), ZeroWithTypeLike(x),
+                       IsExactAffineMultiple(c1.Eval(), c2.Eval(), c3.Eval(), c4.Eval()));
 
     TVM_TRY_REWRITE_IF(floormod(x * c1, x * c2), x * floormod(c1, c2), c2.Eval()->value != 0);
 
