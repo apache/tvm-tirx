@@ -40,9 +40,44 @@
 #include <unordered_set>
 #include <utility>
 
+#include "../ir/data_type_rewriter.h"
+
 namespace tvm {
 namespace tirx {
 using namespace tvm::prim;
+
+namespace {
+// Rebuild changed comparisons with the usual PrimExpr operators. This folds
+// constant template conditions without simplifying the entire caller.
+class ParameterBinder final : public DataTypeLegalizer {
+ public:
+  TVM_DEFINE_OBJECT_FUNCTOR_DEFAULT_CONSTRUCTOR(ParameterBinder, DataTypeLegalizer)
+  using DataTypeLegalizer::Mutate_;
+
+  UnchangedOr<Stmt> Mutate_(const IfObj* op, InplaceMode mode) final {
+    auto condition = Mutate(op->condition, mode).ValueOrUnchanged(op->condition);
+    if (const auto* flag = condition.as<IntImmObj>()) {
+      if (flag->value == 0 && !op->else_case) return SeqStmt(ffi::Array<Stmt>{});
+      auto branch = flag->value == 0 ? op->else_case.value() : op->then_case;
+      return Mutate(branch, mode).ValueOrUnchanged(branch);
+    }
+    return DataTypeLegalizer::Mutate_(op, mode);
+  }
+};
+}  // namespace
+
+Function BindTrailingParams(Function func, const ffi::Array<Expr>& actuals) {
+  auto fresh = RenewDef(std::move(func));
+  auto params = fresh->params;
+  TVM_FFI_ICHECK_GE(params.size(), actuals.size());
+  auto binder = ffi::make_object<ParameterBinder>();
+  for (size_t i = actuals.size(); i > 0; --i) {
+    binder->VarRemapSet(params.back(), actuals[i - 1]);
+    params.pop_back();
+  }
+  auto body = binder->Mutate(fresh->body).ValueOrUnchanged(fresh->body);
+  return Function(params, body, fresh->ret_type, fresh->attrs, fresh->loc);
+}
 
 namespace {
 class IRConvertSSA final : public StmtExprMutator {

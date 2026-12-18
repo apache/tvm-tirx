@@ -26,6 +26,10 @@ from tvm_tirx.script.ir_builder.base import auto_emit_void_call as _auto_emit_vo
 from . import layout as layout
 from .axis import Axis as Axis
 from .backend_config import BackendConfig as BackendConfig
+from .lang.host import driver as driver
+from .lang.host import driver_call as driver_call
+from .lang.host import runtime as runtime
+from .lang.host import runtime_call as runtime_call
 from .launch import AccessPolicyWindow as AccessPolicyWindow
 from .launch import KernelAttributes as KernelAttributes
 from .launch import LaunchCompletionEvent as LaunchCompletionEvent
@@ -40,26 +44,31 @@ from .tile.instructions import make_namespace as _make_tensor_namespace
 # pylint: disable=protected-access
 
 
-def _checked_call(api, name, args):
-    from tvm_tirx.tirx.op import call_extern
+def default_stream():
+    """Select CUDA's null stream explicitly, even when TVM-FFI has a current stream."""
+    from tvm_tirx.script import tirx as T
 
-    if not isinstance(name, str) or not name.isascii() or not name.isidentifier():
-        raise ValueError(f"Expected a CUDA C function name, got {name!r}")
-    return call_extern(name, *args, ty="int32", attrs={"cuda_check": api})
-
-
-def driver_call(name: str, *args):
-    """Call a CUresult API as a statement in a standalone host wrapper.
-
-    Use with T.evaluate. LowerCUDAHostLaunch checks the result and reports
-    errors through TVM-FFI. Use T.call_extern for APIs returning other types.
-    """
-    return _checked_call("driver", name, args)
+    return T.reinterpret(T.uint64(0), ty="handle")
 
 
-def runtime_call(name: str, *args):
-    """Call a cudaError_t API with the same checked statement contract as driver_call."""
-    return _checked_call("runtime", name, args)
+def _kernel_arg(kernel, index, arg):
+    from tvm_tirx.tirx import TensorType, is_tensor_var
+
+    if isinstance(arg, _ir.TensorRegion):
+        raise TypeError(f"{kernel} argument {index} is a region. Pass an explicit pointer.")
+    if isinstance(arg, _ir.Expr) and isinstance(arg.ty, TensorType):
+        if not is_tensor_var(arg):
+            raise TypeError(
+                f"{kernel} argument {index} must be bound to a tensor variable. "
+                "Pass the variable or an explicit pointer."
+            )
+        if arg.ty.scope.name != "global" or not arg.ty.has_default_layout():
+            raise TypeError(
+                f"{kernel} argument {index} requires a compact global tensor with zero origin. "
+                "Pass an explicit pointer for other layouts."
+            )
+        return arg.data
+    return arg
 
 
 def launch(kernel: str, grid, block, args=(), *, stream=None, dynamic_smem_bytes=None, **options):
@@ -67,14 +76,17 @@ def launch(kernel: str, grid, block, args=(), *, stream=None, dynamic_smem_bytes
 
     Each of ``grid`` and ``block`` accepts an integer expression or a tuple of
     one to three expressions in x, y, z order. Missing dimensions default to 1.
-    Pass device pointers and scalars in ``args`` in kernel ABI order. For example,
-    ``T.cuda.launch("add_one", T.ceildiv(n, threads), threads, (x.data, y.data, n))``.
+    Pass a tuple or list in kernel ABI order. Compact global tensor variables
+    with zero origin pass their data pointers. Scalar widths are preserved. For example,
+    ``T.cuda.launch("add_one", T.ceildiv(n, threads), threads, (x, y, n))``.
 
     Pass additional launch fields by keyword. Direct cubin launches support
     ``stream`` and ``dynamic_smem_bytes``. Set ``cuda.cubin`` on
     the IRModule to raw bytes or a map from symbols to bytes. Use ``"symbol.kernel"``
     to select an image. With one image the kernel name alone is sufficient.
     """
+    from tvm_ffi import Array
+
     from tvm_tirx.script.ir_builder.stmt import unpack_
     from tvm_tirx.tirx.op import call_ffi_kernel
 
@@ -84,14 +96,21 @@ def launch(kernel: str, grid, block, args=(), *, stream=None, dynamic_smem_bytes
         and all(part.isidentifier() for part in kernel.split(".", 1))
     ):
         raise ValueError(f"Expected CUDA kernel symbol 'kernel' or 'cubin.kernel', got {kernel!r}")
-    config = LaunchConfig(
-        grid=unpack_(grid),
-        block=unpack_(block),
-        stream=stream,
-        dynamic_smem_bytes=dynamic_smem_bytes,
-        **options,
-    )
-    return call_ffi_kernel(kernel, *unpack_(args), launch=config)
+    try:
+        config = LaunchConfig(
+            grid=unpack_(grid),
+            block=unpack_(block),
+            stream=stream,
+            dynamic_smem_bytes=dynamic_smem_bytes,
+            **options,
+        )
+    except (TypeError, ValueError) as err:
+        raise type(err)(f"Invalid launch for {kernel}. {err}") from None
+    args = unpack_(args)
+    if not isinstance(args, tuple | list | Array):
+        raise TypeError(f"{kernel} expects an argument sequence. Use (arg,) for one argument.")
+    operands = [_kernel_arg(kernel, i, arg) for i, arg in enumerate(args, 1)]
+    return call_ffi_kernel(kernel, *operands, launch=config)
 
 
 class _CpAsyncRaw:

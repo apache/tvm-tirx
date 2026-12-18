@@ -190,6 +190,7 @@ def compile(  # pylint: disable=redefined-builtin
         assert isinstance(mod, tvm_tirx.IRModule)
 
     from tvm_tirx.backend.config import prepare_target
+    from tvm_tirx.backend.cuda.host_object import _requires_cuda_host
 
     target = prepare_target(target, mod)
 
@@ -240,8 +241,8 @@ def compile(  # pylint: disable=redefined-builtin
     host_mod, device_mod_dict = _split_host_device_modules(mod)
 
     # Direct launches must be resolved before LowerTVMBuiltin turns them into packed calls.
-    has_cubin = "cuda.cubin" in host_mod.attrs
-    if has_cubin:
+    direct_host = _requires_cuda_host(host_mod)
+    if direct_host:
         from tvm_tirx.backend.cuda.host_object import _lower_cuda_host
 
         host_mod = _lower_cuda_host(host_mod, device_mod_dict, target, target_host)
@@ -255,7 +256,7 @@ def compile(  # pylint: disable=redefined-builtin
 
     # Convert TIR IRModules to runtime Module by calling target.build
     module = _codegen_host_and_device(host_mod, device_mod_dict, target_host)
-    if has_cubin:
+    if direct_host:
         from tvm_tirx.backend.cuda.host_object import _emit_cuda_host
 
         return _emit_cuda_host(host_mod, module, target_host)

@@ -100,7 +100,7 @@ the usual ``tvm_tirx.compile`` entry point.
    @T.function
    def wrapper(x: T.Tensor((n,), T.float32), y: T.Tensor((n,), T.float32), threads: T.int32):
        if n > 0:
-           T.cuda.launch("add_one", T.ceildiv(n, threads), threads, (x.data, y.data, n))
+           T.cuda.launch("add_one", T.ceildiv(n, threads), threads, (x, y, n))
 
    image = Path("add_one.cubin").read_bytes()
    program = tvm_tirx.IRModule.from_expr(wrapper).with_attr("cuda.cubin", image)
@@ -112,8 +112,15 @@ the usual ``tvm_tirx.compile`` entry point.
 of one to three integer expressions for each of ``grid`` and ``block``.
 The axes are x, y, z and missing axes default to 1. Here the tensor length
 and the thread count are known only at execution time. They are ordinary
-IR operands. Supply device pointers and scalar arguments in kernel ABI order.
-For a kernel without parameters, omit ``args`` or pass ``()``.
+IR operands. Supply a tuple or list in kernel ABI order. For a kernel
+without parameters, omit ``args`` or pass ``()``.
+
+For a compact global tensor variable with a zero-origin layout, passing
+``x`` is equivalent to passing ``x.data``. Bind a tensor-valued expression
+to a variable before passing it. A region or a noncompact layout needs
+an explicit pointer and any strides expected by the kernel. Scalar arguments
+keep their types. Here ``n`` is declared as ``int32`` to match the kernel's
+``int`` parameter. The compiler does not infer a signature from the cubin.
 
 For a 2D kernel, pass tuples and supply optional fields by keyword.
 For example, if ``tile`` takes a pointer, width and height, a host function
@@ -123,7 +130,7 @@ with a stream handle can launch it as follows.
 
    T.cuda.launch(
        "tile", (T.ceildiv(width, 16), T.ceildiv(height, 8)), (16, 8),
-       (x.data, width, height), stream=stream, dynamic_smem_bytes=512,
+       (x, width, height), stream=stream, dynamic_smem_bytes=512,
    )
 
 For a module written in TVMScript, declare the same attribute once for
@@ -140,7 +147,7 @@ loads the image lazily on the first launch.
        @T.function
        def main(x: T.Tensor((n,), T.float32), y: T.Tensor((n,), T.float32)):
            if n > 0:
-               T.cuda.launch("add_one", T.ceildiv(n, 256), 256, (x.data, y.data, n))
+               T.cuda.launch("add_one", T.ceildiv(n, 256), 256, (x, y, n))
 
    ex = tvm_tirx.compile(Program, target="cuda")
    ex(x, y)
@@ -166,8 +173,8 @@ The following host function computes ``(x + 1) * 2`` in place.
 
        @T.function
        def main(x: T.Tensor((32,), T.int32)):
-           T.cuda.launch("inc.run", 1, 32, (x.data,))
-           T.cuda.launch("scale.run", 1, 32, (x.data,))
+           T.cuda.launch("inc.run", 1, 32, (x,))
+           T.cuda.launch("scale.run", 1, 32, (x,))
 
    ex = tvm_tirx.compile(Pipeline, target="cuda")
 
@@ -178,18 +185,49 @@ must specify one, even when the kernel names differ. A qualified launch
 requires a matching entry in ``cuda.cubin`` at compile time. CUDA checks
 the actual kernel name on first use.
 
+The ``cuda.cubin`` attribute selects direct launch lowering. Without an
+image, unqualified calls using ``T.cuda.LaunchConfig`` still follow the
+ordinary packed-call path. A launch configuration alone does not select
+a precompiled image.
+
 On native 64-bit Linux, use a host-only wrapper. Pass temporary device
 storage as a preallocated tensor argument. ``T.alloc_tensor`` requires
 TIRx runtime workspace callbacks and is rejected for standalone wrappers.
-The GPU must support each image that executes. An omitted stream defaults
-to the current TVM-FFI stream for the device.
+A launch without tensor arguments uses the current CUDA context. If the
+calling thread has no context, the wrapper initializes one on the current
+device. The GPU must support each image that executes.
 
-Both ``host="llvm"`` and ``host="c"`` use the same lowering. The generated
-wrapper selects the device, resolves each kernel in the current context,
-prepares the arguments and calls ``cuLaunchKernelEx``. Both backends emit
-each referenced image once as read-only bytes in the host object. All entry
-points share one lazily initialized CUDA library per image symbol. An unused
-image is omitted. A failed initialization can be retried independently.
+The wrapper supports device pointers, signed and unsigned 8-, 16-, 32- and
+64-bit integers, FP16, BF16, FP32 and FP64. Grid and block dimensions must
+be positive. A block can contain at most 1024 threads, including when its
+dimensions are computed at run time.
+
+* Omit ``stream`` to use the current TVM-FFI stream for the device.
+* Pass ``stream=T.cuda.default_stream()`` to select CUDA's null stream.
+* Pass a stream handle to enqueue work on that stream.
+
+When static and dynamic shared memory together exceed the default limit,
+the wrapper checks the device's opt-in limit and configures the function
+before launching it.
+
+Both ``host="llvm"`` and ``host="c"`` use the same lowering. At each
+``T.cuda.launch`` site, the C++ pass checks the block dimensions before
+evaluating grid and argument expressions such as ``T.ceildiv(n, threads)``.
+It packs arguments into a CUDA ``void**`` array and instantiates a
+TVMScript function with fresh local variables. The template resolves the
+kernel in the current context, selects the stream, configures shared memory,
+fills in ``CUlaunchConfig`` and calls ``cuLaunchKernelEx``. The pass expands
+the template's checked CUDA calls just like those in user code.
+
+The compiler caches the TVMScript launch, load and unload templates.
+The C++ pass binds the selected library's handle key and kernel name
+at each launch site. It binds the bytes once per referenced image in
+that image's loader, so the templates never retain the supplied cubins.
+
+Both backends emit each referenced image once as read-only bytes in the
+host object. All entry points share one lazily initialized CUDA library
+per image symbol. Unused images are omitted. Each failed initialization
+can be retried independently.
 Module destructors release the initialized libraries on unload.
 Keep the module alive until all work launched from it has finished.
 
@@ -214,16 +252,43 @@ ORC when the CUDA libraries are already visible to the process.
 Checked CUDA calls
 ------------------
 
-In a standalone wrapper, use ``T.cuda.driver_call`` for functions returning
-``CUresult`` and ``T.cuda.runtime_call`` for functions returning ``cudaError_t``.
-For example, these statements select the device and initialize the driver.
+In a standalone host function, use ``T.cuda.driver`` for CUDA Driver APIs
+returning ``CUresult`` and ``T.cuda.runtime`` for CUDA Runtime APIs returning
+``cudaError_t``. Both builders emit a checked statement. If the first
+argument is an output pointer to a 32-bit integer or an opaque handle,
+use ``out="int32"`` or ``out="handle"`` and supply the remaining arguments.
+The builder allocates a host stack slot and returns a read of that slot.
+For a query without a kernel launch, omit ``cuda.cubin``. The resulting
+object needs no library loader or destructor. Checked calls still require
+a CUDA target with a C or LLVM host. Compiling for a CPU-only target
+raises an error so that a CUDA status cannot be silently discarded.
 
 .. code-block:: python
 
-   T.evaluate(T.cuda.driver_call("cuInit", 0))
-   T.evaluate(T.cuda.runtime_call("cudaSetDevice", 0))
+   @T.function
+   def device_count() -> T.int32:
+       return T.cuda.runtime("cudaGetDeviceCount", out="int32")
 
-``LowerCUDAHostLaunch(cubin)`` expands each checked statement into one
+   query = tvm_tirx.compile(device_count, target="cuda")
+   count = query["device_count"]()
+
+Checked calls also compose with launches. For example, a host function
+can select a device by ordinal before launching a kernel without arguments.
+
+.. code-block:: python
+
+   @T.function
+   def run_on(ordinal: T.int32):
+       T.cuda.driver("cuInit", 0)
+       device = T.cuda.driver("cuDeviceGet", ordinal, out="int32")
+       T.cuda.runtime("cudaSetDevice", device)
+       T.cuda.launch("ping", 1, 1)
+
+For other signatures, pass every argument explicitly, including any output
+pointers. The lower-level forms ``T.evaluate(T.cuda.driver_call(...))``
+and ``T.evaluate(T.cuda.runtime_call(...))`` remain available.
+
+``LowerCUDAHostLaunch`` expands each checked statement into one
 external C call and a branch on its status. Failure raises a TVM-FFI error
 with the API name and CUDA error string. For functions returning data or
 calls whose status the wrapper handles itself, use ``T.call_extern``.
@@ -249,7 +314,7 @@ with TVM-FFI:
    import tvm_ffi
 
    module = tvm_ffi.load_module("./wrapper.so")
-   module["wrapper"](x, y)
+   module["wrapper"](x, y, 256)
 
 The generated wrapper embeds the cubin, packs arguments and calls
 ``cuLaunchKernelEx`` directly. Deployment requires TVM-FFI, the CUDA driver,
