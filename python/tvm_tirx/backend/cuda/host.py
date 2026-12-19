@@ -35,6 +35,29 @@ def _validate_cubin(cubin, symbol=None):
         raise ValueError(f"Expected a 64-bit little-endian CUDA ELF cubin{label}")
 
 
+def _cuda_binary(device_mod):
+    """Return one built CUDA image and its symbols, compiling source fallback once."""
+    if device_mod.kind != "cuda":
+        raise ValueError(f"Expected a CUDA device import, got {device_mod.kind!r}")
+    binary, fmt, names = device_mod["__tvm_cuda_binary"]()
+    if fmt == "cuda":
+        from .compiler import compile_source
+
+        config = parse_backend_config(device_mod.inspect_source("backend_config") or "{}")
+        arch = config.get("cuda", {}).get("arch")
+        target = {"kind": "cuda", "arch": arch} if arch is not None else None
+        result = compile_source(bytes(binary).decode(), config, target=target)
+        binary, fmt = result.binary, result.target_format
+    if fmt not in ("cubin", "fatbin", "ptx"):
+        raise ValueError(f"Cannot embed CUDA format {fmt!r}")
+    names = tuple(str(name) for name in names)
+    # cuLibraryLoadData accepts PTX as a null-terminated string.
+    binary = bytes(binary)
+    if fmt == "ptx" and not binary.endswith(b"\0"):
+        binary += b"\0"
+    return binary, names
+
+
 def export_cuda_host(mod: Module, *, cubin: bytes | None = None) -> str:
     """Return C++ host source with embedded device binaries.
 
@@ -66,30 +89,14 @@ def export_cuda_host(mod: Module, *, cubin: bytes | None = None) -> str:
         if device_mod in visited:
             return
         visited.add(device_mod)
-        if device_mod.kind != "cuda":
-            raise ValueError(f"Expected a CUDA device import, got {device_mod.kind!r}")
         for imported in device_mod.imports:
             collect(imported)
-        binary, fmt, names = device_mod["__tvm_cuda_binary"]()
-        if fmt == "cuda":
-            from .compiler import compile_source
-
-            config = device_mod.inspect_source("backend_config")
-            if not config:
-                config = "{}"
-            config = parse_backend_config(config)
-            arch = config.get("cuda", {}).get("arch")
-            target = {"kind": "cuda", "arch": arch} if arch is not None else None
-            result = compile_source(bytes(binary).decode(), config, target=target)
-            binary, fmt = result.binary, result.target_format
-        if fmt not in ("cubin", "fatbin", "ptx"):
-            raise ValueError(f"Cannot embed CUDA format {fmt!r}")
-        names = tuple(str(name) for name in names)
+        binary, names = _cuda_binary(device_mod)
         duplicate = symbols.intersection(names)
         if duplicate:
             raise ValueError(f"Duplicate CUDA kernel symbols: {sorted(duplicate)}")
         symbols.update(names)
-        binaries.append((bytes(binary), names))
+        binaries.append((binary, names))
 
     if cubin is not None:
         if mod.imports:

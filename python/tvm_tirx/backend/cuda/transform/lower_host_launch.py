@@ -172,10 +172,17 @@ def LowerCUDAHostLaunch(cubin: bytes | Mapping[str, bytes] | None = None):
     for launches. Each referenced image owns one lazily initialized library
     shared across the module's host entry points.
     """
+    return _lower_cuda_host_launch(cubin, ())
+
+
+def _lower_cuda_host_launch(cubin, generated):
+    """Keep compiler-produced images out of the user-visible cubin namespace."""
     lower = get_global_func("tirx.backend.cuda.transform.LowerCUDAHostLaunch")
     if cubin is None:
-        return lower({}, None, None, None)
-    if isinstance(cubin, Mapping):
+        if not generated:
+            return lower({}, (), None, None, None)
+        cubin = {}
+    elif isinstance(cubin, Mapping):
         if not cubin:
             raise ValueError("cuda.cubin requires at least one image")
         for symbol in cubin:
@@ -183,4 +190,4 @@ def LowerCUDAHostLaunch(cubin: bytes | Mapping[str, bytes] | None = None):
                 raise ValueError(f"Expected a C identifier for the cubin symbol, got {symbol!r}")
     else:
         cubin = {"": cubin}
-    return lower(cubin, *_library_callbacks(), _launch_template())
+    return lower(cubin, generated, *_library_callbacks(), _launch_template())

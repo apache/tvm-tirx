@@ -137,21 +137,15 @@ def _build_for_target(mod: IRModule, target: Target) -> tvm_ffi.Module:
     return tvm_tirx.codegen.build_module(mod, target)
 
 
-def _codegen_host_and_device(
-    host_mod: IRModule, device_mod_dict: dict[tuple[Target, str], IRModule], target_host: Target
+def _codegen_host(
+    host_mod: IRModule, device_modules: list[tvm_ffi.Module], target_host: Target
 ) -> tvm_ffi.Module:
-    """Compile each device group and attach it to the host runtime module."""
-
+    """Build the host and attach device modules that require runtime imports."""
     # Get the first module to get the attributes
     # necessary for tirx/tests/python/backend/cuda/test_module_export.py::test_cuda_multi_lib
     mhost_all = ir.IRModule({}, attrs=host_mod.attrs)
 
     mhost_all.update(host_mod)
-    device_modules = []
-    for (target, _config), device_mod in device_mod_dict.items():
-        if len(device_mod.functions) != 0:
-            device_modules.append(_build_for_target(device_mod, target))
-
     mhost = _build_for_target(mhost_all, target_host)
     for dev_mod in device_modules:
         if dev_mod is not None:
@@ -173,6 +167,7 @@ def compile(  # pylint: disable=redefined-builtin
     mod : Union[Function, IRModule]
         The input to be compiled. A CUDA host module can set ``cuda.cubin``
         to raw cubin bytes or a mapping from image symbols to cubin bytes.
+        CUDA device regions in the same module are compiled and embedded alongside them.
     target : Optional[Union[str, Target]]
         The target for compilation, including backend configuration defaults.
     pipeline : Union[None, str, tvm_tirx.ir.transform.Pass]
@@ -240,22 +235,22 @@ def compile(  # pylint: disable=redefined-builtin
     # Step 4: Get host and device modules
     host_mod, device_mod_dict = _split_host_device_modules(mod)
 
-    # Direct launches must be resolved before LowerTVMBuiltin turns them into packed calls.
+    # Step 5: Compile each device group once. Standalone CUDA hosts consume
+    # the binaries before LowerTVMBuiltin. Other hosts import the modules.
+    device_modules = [
+        _build_for_target(finalize_device_passes()(device_mod), device_target)
+        for (device_target, _), device_mod in device_mod_dict.items()
+        if device_mod.functions
+    ]
     direct_host = _requires_cuda_host(host_mod)
     if direct_host:
         from tvm_tirx.backend.cuda.host_object import _lower_cuda_host
 
-        host_mod = _lower_cuda_host(host_mod, device_mod_dict, target, target_host)
+        host_mod = _lower_cuda_host(host_mod, device_modules, target, target_host)
+        device_modules = []
 
-    # Step 5: Apply finalization passes
     host_mod = finalize_host_passes()(host_mod)
-    device_mod_dict = {
-        target: finalize_device_passes()(device_mod)
-        for target, device_mod in device_mod_dict.items()
-    }
-
-    # Convert TIR IRModules to runtime Module by calling target.build
-    module = _codegen_host_and_device(host_mod, device_mod_dict, target_host)
+    module = _codegen_host(host_mod, device_modules, target_host)
     if direct_host:
         from tvm_tirx.backend.cuda.host_object import _emit_cuda_host
 
