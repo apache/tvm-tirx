@@ -85,6 +85,7 @@ Table of Contents
    advanced/extending_ir_in_rust
    advanced/defining_ir_extensions
    advanced/using_ir_extensions
+   advanced/autoloading_a_backend
 
 .. toctree::
    :maxdepth: 1
