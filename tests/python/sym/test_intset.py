@@ -502,5 +502,103 @@ def test_estimate_region_accepts_external_analyzer():
     assert not analyzer.can_prove_equal(upper_without_analyzer[0].min_value, 0)
 
 
+def test_truncmod_signed_bounds():
+    IntImm = tvm_tirx.ir.IntImm
+    Range = tvm_tirx.ir.Range
+    BindingConstraint = tvm_tirx.sym.BindingConstraint
+    ConstraintContext = tvm_tirx.sym.ConstraintContext
+    IntervalSet = tvm_tirx.sym.IntervalSet
+    PredicateConstraint = tvm_tirx.sym.PredicateConstraint
+    ProofStrength = tvm_tirx.sym.ProofStrength
+    RangeConstraint = tvm_tirx.sym.RangeConstraint
+    tmod = tirx.truncmod
+    ck = IntSetChecker()
+    neg_inf = tvm_tirx.sym.int_set.neg_inf()
+    pos_inf = tvm_tirx.sym.int_set.pos_inf()
+    unbounded = IntervalSet(neg_inf, pos_inf)
+
+    # Unbounded signed dividend (Everything interval) can produce negative remainders.
+    n = tirx.Var("n", "int32")
+    rem = tmod(n, IntImm("int32", 3))
+    iset = ck.analyzer.int_set(rem, {n: unbounded})
+    assert isinstance(iset.min_value, IntImm) and int(iset.min_value) == -2
+    assert isinstance(iset.max_value, IntImm) and int(iset.max_value) == 2
+
+    # Signed range in ConstraintContext enters Combine<prim::Mod> during CanProve(SYMBOLIC_BOUND).
+    s = tirx.Var("s", "int32")
+    cc_signed = ConstraintContext()
+    cc_signed.append(RangeConstraint(s, Range(IntImm("int32", -5), IntImm("int32", 5))))
+    an_signed = Analyzer()
+    an_signed.sync_constraint_context(cc_signed)
+    assert not an_signed.can_prove(tmod(s, IntImm("int32", 3)) >= 0, ProofStrength.SYMBOLIC_BOUND)
+
+    # Unbounded BindingConstraint synced into ConstraintContext also enters Combine<prim::Mod>.
+    u_sym = tirx.Var("u_sym", "int32")
+    cc_unbounded = ConstraintContext()
+    cc_unbounded.append(BindingConstraint(u_sym, tirx.call_pure_extern("unknown_i32", ty="int32")))
+    an_unbounded = Analyzer()
+    an_unbounded.sync_constraint_context(cc_unbounded)
+    assert not an_unbounded.can_prove(
+        tmod(u_sym, IntImm("int32", 3)) >= 0, ProofStrength.SYMBOLIC_BOUND
+    )
+
+    # Non-positive range proves <= 0 (and not >= 0) under SYMBOLIC_BOUND.
+    neg = tirx.Var("neg", "int32")
+    cc_neg = ConstraintContext()
+    cc_neg.append(RangeConstraint(neg, Range(IntImm("int32", -10), IntImm("int32", 1))))
+    an_neg = Analyzer()
+    an_neg.sync_constraint_context(cc_neg)
+    assert an_neg.can_prove(tmod(neg, IntImm("int32", 3)) <= 0, ProofStrength.SYMBOLIC_BOUND)
+    assert not an_neg.can_prove(tmod(neg, IntImm("int32", 3)) >= 0, ProofStrength.SYMBOLIC_BOUND)
+
+    # Mixed-sign, non-positive, non-negative, half-bounded, unit, and negative divisor intervals.
+    x = tirx.Var("x", "int32")
+    ck.verify(tmod(x, 3), {x: IntervalSet(-5, 5)}, (-2, 2))
+    ck.verify(tmod(x, 3), {x: IntervalSet(-10, 0)}, (-2, 0))
+    ck.verify(tmod(x, 3), {x: IntervalSet(0, 10)}, (0, 2))
+    ck.verify(tmod(x, 3), {x: IntervalSet(neg_inf, 0)}, (-2, 0))
+    ck.verify(tmod(x, 3), {x: IntervalSet(0, pos_inf)}, (0, 2))
+    ck.verify(tmod(x, 1), {x: unbounded}, (0, 0))
+    ck.verify(tmod(x, -3), {x: IntervalSet(-5, 5)}, (-2, 2))
+
+    # Unsigned dividend remains non-negative even when its interval is unbounded.
+    u = tirx.Var("u", "uint32")
+    u_rem = tmod(u, tirx.const(3, "uint32"))
+    u_iset = ck.analyzer.int_set(u_rem, {u: unbounded})
+    assert isinstance(u_iset.min_value, IntImm) and int(u_iset.min_value) == 0
+    assert isinstance(u_iset.max_value, IntImm) and int(u_iset.max_value) == 2
+
+    # Symbolic dividend bounds proved via ConstraintContext.
+    k = tirx.Var("k", "int32")
+    cc_kpos = ConstraintContext()
+    cc_kpos.append(PredicateConstraint(k >= 0))
+    an_kpos = Analyzer()
+    an_kpos.sync_constraint_context(cc_kpos)
+    kpos_iset = an_kpos.int_set(tmod(x, IntImm("int32", 3)), {x: IntervalSet(k, k + 10)})
+    assert isinstance(kpos_iset.min_value, IntImm) and int(kpos_iset.min_value) == 0
+    assert isinstance(kpos_iset.max_value, IntImm) and int(kpos_iset.max_value) == 2
+
+    cc_kneg = ConstraintContext()
+    cc_kneg.append(PredicateConstraint(k <= 0))
+    an_kneg = Analyzer()
+    an_kneg.sync_constraint_context(cc_kneg)
+    kneg_iset = an_kneg.int_set(tmod(x, IntImm("int32", 3)), {x: IntervalSet(k - 10, k)})
+    assert isinstance(kneg_iset.min_value, IntImm) and int(kneg_iset.min_value) == -2
+    assert isinstance(kneg_iset.max_value, IntImm) and int(kneg_iset.max_value) == 0
+
+    # Symbolic positive divisor produces symmetric/non-positive symbolic bounds.
+    d = tirx.Var("d", "int32")
+    cc_d = ConstraintContext()
+    cc_d.append(PredicateConstraint(d >= 1))
+    an_d = Analyzer()
+    an_d.sync_constraint_context(cc_d)
+    d_mix = an_d.int_set(tmod(x, d), {x: IntervalSet(-5, 5)})
+    assert an_d.can_prove_equal(d_mix.min_value, 1 - d)
+    assert an_d.can_prove_equal(d_mix.max_value, d - 1)
+    d_neg = an_d.int_set(tmod(x, d), {x: IntervalSet(-10, 0)})
+    assert an_d.can_prove_equal(d_neg.min_value, 1 - d)
+    assert an_d.can_prove_equal(d_neg.max_value, 0)
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()

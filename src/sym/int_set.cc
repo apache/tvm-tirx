@@ -242,7 +242,7 @@ inline IntervalSet Combine<prim::Div>(AnalyzerObj* analyzer, IntervalSet a, Inte
 
 template <>
 inline IntervalSet Combine<prim::Mod>(AnalyzerObj* analyzer, IntervalSet a, IntervalSet b,
-                                      const prim::ModObj* op) {
+                                      const prim::ModObj* /* op */) {
   if (a->IsSinglePoint() && b->IsSinglePoint()) {
     return IntervalSet::SinglePoint(truncmod(a->min_value, b->min_value));
   }
@@ -254,12 +254,18 @@ inline IntervalSet Combine<prim::Mod>(AnalyzerObj* analyzer, IntervalSet a, Inte
     if (IsZero(divisor)) {
       TVM_FFI_THROW(InternalError) << "Modular by zero in CombineInterval Mod";
     }
-    // We need to add more bound constraints throughout the code.
-    // The logic below assumes a is non-negative, which usually
-    // is the case of our application.
-    // TODO(tqchen): add bound constraints for a.
-    if (analyzer->CanProveGreaterEqual(divisor, 0)) {
+    if (divisor.ty().MatchesCode(DLDataTypeCode::kDLUInt)) {
       return IntervalSet(IntImm(divisor.ty(), 0), divisor - 1);
+    }
+    if (analyzer->CanProveGreaterEqual(divisor, 0)) {
+      PrimExpr bound = divisor - 1;
+      if (a->HasLowerBound() && analyzer->CanProveGreaterEqual(a->min_value, 0)) {
+        return IntervalSet(IntImm(divisor.ty(), 0), bound);
+      }
+      if (a->HasUpperBound() && analyzer->CanProveLess(a->max_value, 1)) {
+        return IntervalSet(-bound, IntImm(divisor.ty(), 0));
+      }
+      return IntervalSet(-bound, bound);
     } else {
       PrimExpr bound = prim::IntegerAbs(divisor) - 1;
       return IntervalSet(-bound, bound);
