@@ -116,7 +116,7 @@ macro(find_llvm use_llvm)
     # LLVMConfig.cmake exports command-line flags as one space-separated string.
     separate_arguments(LLVM_DEFINITIONS NATIVE_COMMAND "${LLVM_DEFINITIONS}")
     llvm_map_components_to_libnames(LLVM_LIBS "all")
-    if (NOT LLVM_LIBS AND TARGET LLVM)
+    if (NOT LLVM_LIBS AND CMAKE_CROSSCOMPILING AND TARGET LLVM)
       set(LLVM_LIBS LLVM)
     endif()
     if (NOT LLVM_LIBS)
