@@ -35,6 +35,7 @@
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/support/bytes_io.h>
 
+#include <algorithm>
 #include <array>
 #include <memory>
 #include <mutex>
@@ -82,6 +83,10 @@ class CUDAModuleObj : public ffi::ModuleObj {
   }
   // destructor
   ~CUDAModuleObj() {
+    // Cross-compilation can produce a binary without loading it on any device.
+    if (std::none_of(module_.begin(), module_.end(), [](CUmodule m) { return m != nullptr; })) {
+      return;
+    }
     int previous_device = -1;
     cudaError_t get_device_err = cudaGetDevice(&previous_device);
     for (size_t i = 0; i < module_.size(); ++i) {
