@@ -97,6 +97,16 @@ class PackedLaunchPlan {
     }
   }
 
+  // Both host emitters consume a symbol followed by kernel and launch operands.
+  size_t LaunchBegin(size_t num_args, int64_t num_kernel_args) const {
+    if (num_args <= num_values)
+      throw std::invalid_argument("CUDA kernel call is missing launch arguments");
+    size_t begin = num_args - num_values;
+    if ((!legacy || num_kernel_args >= 0) && num_kernel_args != static_cast<int64_t>(begin - 1))
+      throw std::invalid_argument("CUDA device argument count disagrees with launch configuration");
+    return begin;
+  }
+
   LaunchValues Extract(tvm::ffi::PackedArgs args, size_t kernel_args) const {
     if (static_cast<size_t>(args.size()) != kernel_args + num_values)
       throw std::invalid_argument(

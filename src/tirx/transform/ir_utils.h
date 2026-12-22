@@ -38,6 +38,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -49,6 +50,19 @@ namespace tirx {
 inline bool IsConfiguredKernelCall(const CallObj* call) {
   const auto* attrs = call->attrs.as<CallFFIKernelAttr>();
   return call->op.same_as(call_ffi_kernel_op()) && attrs && !attrs->launch_fields.empty();
+}
+
+/*! \brief Lower a kernel call that must use the ordinary packed ABI. */
+inline Call LowerPackedKernelCall(Call call) {
+  // A qualified CUDA entry may never fall through to a packed function.
+  const auto* name = call->args.empty() ? nullptr : call->args[0].as<StringImmObj>();
+  if (name && IsConfiguredKernelCall(call.get())) {
+    std::string_view symbol(name->value.data(), name->value.size());
+    TVM_FFI_CHECK(symbol.find('.') == std::string_view::npos, ValueError)
+        << "Qualified CUDA kernel " << name->value << " requires a cuda.cubin module attribute";
+  }
+  call.CopyOnWrite()->op = call_packed_op();
+  return call;
 }
 
 /*!

@@ -93,6 +93,13 @@
 namespace tvm {
 namespace tirx {
 
+// Launch dimensions may divide by a block extent. Host lowering must be able
+// to validate that extent before evaluating the dependent expressions.
+static bool IsLaunchRegion(const RegionStmtObj* op) {
+  return op->op.same_as(launch_thread_op()) || op->op->name == "tirx.device_scope" ||
+         op->op->name == "tirx.device_entry";
+}
+
 // ============================================================================
 // Plan interface types (internal, C++ only)
 // ============================================================================
@@ -623,8 +630,10 @@ class CSEPlanner : public StmtExprVisitor {
 
   /*! \brief Region inputs belong to the parent and the body is a child scope. */
   ffi::Optional<VisitInterrupt> Visit_(const RegionStmtObj* op) override {
-    TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(Visit(op->args));
-    TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(Visit(op->attrs));
+    if (!IsLaunchRegion(op)) {
+      TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(Visit(op->args));
+      TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(Visit(op->attrs));
+    }
     // Unknown operations can impose their own execution policy. Preserve them
     // as an optimization boundary until that operation has a lowering contract.
     if (!op->op.same_as(tirx::launch_thread_op())) return std::nullopt;
@@ -803,7 +812,9 @@ class CSERewriter : public StmtExprMutator {
    */
   UnchangedOr<ffi::Any> Mutate(ffi::AnyView input, InplaceMode inplace_mode) override {
     if (opaque_body_) return StmtExprMutator::Mutate(input, inplace_mode);
-    if (auto* call = input.as<CallObj>(); call && IsConfiguredKernelCall(call)) {
+    auto* call = input.as<CallObj>();
+    if ((call && IsConfiguredKernelCall(call)) ||
+        (launch_args_ && input.as<ffi::ArrayObj>() == launch_args_)) {
       // As for opaque regions, remap rebuilt tensor variables without CSE.
       opaque_body_ = true;
       auto result = StmtExprMutator::Mutate(input, inplace_mode);
@@ -851,8 +862,18 @@ class CSERewriter : public StmtExprMutator {
   }
 
   UnchangedOr<Stmt> Mutate_(const RegionStmtObj* op, InplaceMode inplace_mode) override {
-    if (opaque_body_ || op->op.same_as(tirx::launch_thread_op()))
-      return StmtExprMutator::Mutate_(op, inplace_mode);
+    if (opaque_body_) return StmtExprMutator::Mutate_(op, inplace_mode);
+    if (IsLaunchRegion(op)) {
+      // Keep optimizing launch_thread bodies, but never substitute a CSE
+      // binding from another scope into a protected launch operand.
+      auto* saved = launch_args_;
+      launch_args_ = op->args.get();
+      opaque_body_ = !op->op.same_as(launch_thread_op());
+      auto result = StmtExprMutator::Mutate_(op, inplace_mode);
+      opaque_body_ = false;
+      launch_args_ = saved;
+      return result;
+    }
     // Match the planner's opaque boundary: only operands outside the body
     // participate in this plan and may reference its CSE bindings.
     auto args = Mutate(op->args, inplace_mode).as_or_throw<UnchangedOr<ffi::Array<Expr>>>();
@@ -874,6 +895,7 @@ class CSERewriter : public StmtExprMutator {
  private:
   /*! \brief Traverse opaque bodies only to remap variables. */
   bool opaque_body_ = false;
+  const ffi::Object* launch_args_ = nullptr;
   /*! \brief Plan: stmts to insert each target (keyed by object identity). */
   InsertBeforeTable insert_before_;
   /*! \brief Plan: expressions to replace with CSE vars. */

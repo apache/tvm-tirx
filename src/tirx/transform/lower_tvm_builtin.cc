@@ -39,8 +39,6 @@
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
-#include <string_view>
-
 #include "ir_utils.h"
 
 namespace tvm {
@@ -249,17 +247,7 @@ class BuiltinLower : public StmtExprMutator {
                                   op->op.same_as(backend::cuda::tensormap_encode_tiled_op())))
       return rewritten;
     auto call = std::move(rewritten).ValueOrUnchanged(ffi::GetRef<Expr>(op)).as_or_throw<Call>();
-    if (call->op.same_as(call_ffi_kernel_op())) {
-      // Only a CUDA launch with a qualified image name needs cubin resolution.
-      // Never fall through to a global packed function with the same name.
-      const auto* name = call->args.empty() ? nullptr : call->args[0].as<StringImmObj>();
-      if (name && IsConfiguredKernelCall(call.get())) {
-        std::string_view symbol(name->value.data(), name->value.size());
-        TVM_FFI_CHECK(symbol.find('.') == std::string_view::npos, ValueError)
-            << "Qualified CUDA kernel " << name->value << " requires a cuda.cubin module attribute";
-      }
-      return Call(call->ty, call_packed_op(), call->args, call->attrs, call->ty_args, call->loc);
-    }
+    if (call->op.same_as(call_ffi_kernel_op())) return LowerPackedKernelCall(std::move(call));
     op = call.get();
     const auto* attr =
         (op->attrs.has_value() ? op->attrs.value().as<backend::cuda::TensorMapEncodeTiledAttr>()
