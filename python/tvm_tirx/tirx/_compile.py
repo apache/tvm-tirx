@@ -217,6 +217,12 @@ def compile(  # pylint: disable=redefined-builtin
     target_host = Target(target_host)
     target_to_bind = target_to_bind.with_host(target_host)
 
+    direct_host = _requires_cuda_host(mod)
+    if direct_host:
+        from tvm_tirx.backend.cuda.host_object import _prepare_cuda_host
+
+        mod, images = _prepare_cuda_host(mod, target, target_host)
+
     # Step 3: Select a pipeline that binds targets after lowering thread launches.
     # Classification and helper specialization require the complete mixed module.
     if pipeline not in (None, "default"):
@@ -242,15 +248,16 @@ def compile(  # pylint: disable=redefined-builtin
         for (device_target, _), device_mod in device_mod_dict.items()
         if device_mod.functions
     ]
-    direct_host = _requires_cuda_host(host_mod)
     if direct_host:
         from tvm_tirx.backend.cuda.host_object import _lower_cuda_host
 
-        host_mod = _lower_cuda_host(host_mod, device_modules, target, target_host)
-        device_modules = []
+        host_mod = _lower_cuda_host(host_mod, images, device_modules)
+        imports = []
+    else:
+        imports = device_modules
 
     host_mod = finalize_host_passes()(host_mod)
-    module = _codegen_host(host_mod, device_modules, target_host)
+    module = _codegen_host(host_mod, imports, target_host)
     if direct_host:
         from tvm_tirx.backend.cuda.host_object import _emit_cuda_host
 

@@ -172,22 +172,35 @@ def LowerCUDAHostLaunch(cubin: bytes | Mapping[str, bytes] | None = None):
     for launches. Each referenced image owns one lazily initialized library
     shared across the module's host entry points.
     """
-    return _lower_cuda_host_launch(cubin, ())
+    return _lower_cuda_host_launch({} if cubin is None else _cubin_images(cubin))
 
 
-def _lower_cuda_host_launch(cubin, generated):
-    """Keep compiler-produced images out of the user-visible cubin namespace."""
+def _cubin_images(cubin):
+    if not isinstance(cubin, Mapping):
+        return {"": cubin}
+    if not cubin:
+        raise ValueError("cuda.cubin requires at least one image")
+    for symbol in cubin:
+        if not (isinstance(symbol, str) and symbol.isascii() and symbol.isidentifier()):
+            raise ValueError(f"Expected a C identifier for the cubin symbol, got {symbol!r}")
+    return dict(cubin)
+
+
+def _lower_cuda_host_launch(images, generated=None):
+    """Bind each generated entry to its device group, outside the user namespace."""
     lower = get_global_func("tirx.backend.cuda.transform.LowerCUDAHostLaunch")
-    if cubin is None:
-        if not generated:
-            return lower({}, (), None, None, None)
-        cubin = {}
-    elif isinstance(cubin, Mapping):
-        if not cubin:
-            raise ValueError("cuda.cubin requires at least one image")
-        for symbol in cubin:
-            if not (isinstance(symbol, str) and symbol.isascii() and symbol.isidentifier()):
-                raise ValueError(f"Expected a C identifier for the cubin symbol, got {symbol!r}")
-    else:
-        cubin = {"": cubin}
-    return lower(cubin, generated, *_library_callbacks(), _launch_template())
+    kernels = None
+    if generated is not None:
+        images = dict(images)
+        kernels = {}
+        for index, (image, names) in enumerate(generated):
+            # A user symbol must be a C identifier, so these keys cannot collide.
+            symbol = f"device.{index}"
+            images[symbol] = image
+            for name in names:
+                if name in kernels:
+                    raise ValueError(f"Duplicate generated CUDA kernel {name}")
+                kernels[name] = symbol
+    if not images:
+        return lower({}, kernels, None, None, None)
+    return lower(images, kernels, *_library_callbacks(), _launch_template())

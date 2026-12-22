@@ -303,10 +303,30 @@ def test_launch_remaps_dynamic_tensor():
     _lower_host(tile, b"image")
 
 
-def test_mixed_image_resolution():
-    """Generated names stay private even when a user entry has the default kernel name."""
+def _mixed_host_source(func, images):
+    """Run the normal split and host passes with stand-in device payloads."""
     from tvm_tirx.backend.cuda.transform.lower_host_launch import _lower_cuda_host_launch
     from tvm_tirx.tirx._compile import _split_host_device_modules
+
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_80"}, host="c")
+    bind = tvm_ffi.get_global_func("tirx.backend.cuda.transform.BindCUDAHostCalls")
+    mod = bind(tvm_tirx.IRModule.from_expr(func), images, True)
+    prepare, finalize, _ = tvm_tirx.tirx.get_default_tir_pipeline(
+        target, mod, target_to_bind=target
+    )
+    host, groups = _split_host_device_modules(prepare(mod))
+    (device,) = groups.values()
+    names = [f.attrs["global_symbol"] for f in device.functions.values()]
+    lowered = _lower_cuda_host_launch(images, [(b"device", names)])(host)
+    assert tvm_tirx.tirx.analysis.check_well_formed(lowered)
+    return tvm_tirx.codegen.build_module(
+        finalize()(lowered), tvm_tirx.target.Target("c")
+    ).inspect_source()
+
+
+def test_mixed_image_resolution():
+    """A packed call, a cubin entry and an outlined kernel can all share a name."""
+    from tvm_tirx.backend.cuda.transform.lower_host_launch import _lower_cuda_host_launch
 
     @T.function
     def pipeline(x: T.Tensor((32,), T.int32)):
@@ -316,31 +336,43 @@ def test_mixed_image_resolution():
         with T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32)):
             i = T.cuda.thread_idx("x")
             x[i] = x[i] * 2
-        T.call_ffi_kernel("packed", 7, launch_params=[], ty="void")
+        T.call_ffi_kernel("pipeline_kernel", 7, launch_params=[], ty="void")
 
-    target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_80"}, host="c")
-    mod = tvm_tirx.IRModule.from_expr(pipeline)
-    prepare, finalize, _ = tvm_tirx.tirx.get_default_tir_pipeline(
-        target, mod, target_to_bind=target
-    )
-    host, groups = _split_host_device_modules(prepare(mod))
-    (device,) = groups.values()
-    names = [f.attrs["global_symbol"] for f in device.functions.values()]
-    assert len(names) == 2 and "pipeline_kernel" not in names
-    generated = [(b"device", names)]
-    lowered = _lower_cuda_host_launch({"ops": b"user"}, generated)(host)
-    assert tvm_tirx.tirx.analysis.check_well_formed(lowered)
-    text = lowered.script()
-    assert text.count("call_ffi_kernel") == 1 and '"packed"' in text
-    c = tvm_tirx.codegen.build_module(
-        finalize()(lowered), tvm_tirx.target.Target("c")
-    ).inspect_source()
+    c = _mixed_host_source(pipeline, {"ops": b"user"})
     assert c.count("cuLaunchKernelEx(") == 3
     assert c.count("cuLibraryLoadData(") == c.count("cuLibraryUnload(") == 2
+    assert "TVMFFIEnvModLookupFromImports" in c
     with pytest.raises(ValueError, match="Ambiguous CUDA kernel"):
-        _lower_cuda_host_launch({"a": b"first", "b": b"other"}, generated)(host)
+        _mixed_host_source(pipeline, {"a": b"first", "b": b"other"})
     with pytest.raises(ValueError, match="Duplicate generated CUDA kernel"):
-        _lower_cuda_host_launch(b"user", generated * 2)(host)
+        _lower_cuda_host_launch({}, [(b"device", ["same"])] * 2)
+
+
+def test_mixed_launch_guards_precede_cse():
+    @T.function
+    def repeated(x: T.Tensor((32,), T.int32), n: T.int32, threads: T.int32):
+        T.cuda.launch("run", 1, 32, (x,))
+        with T.device_entry(launch=T.cuda.LaunchConfig(grid=T.ceildiv(n, threads), block=threads)):
+            i = T.cuda.thread_idx("x")
+            x[i] = x[i] + 1
+        with T.device_entry(launch=T.cuda.LaunchConfig(grid=T.ceildiv(n, threads), block=threads)):
+            j = T.cuda.thread_idx("x")
+            x[j] = x[j] + 1
+
+    @T.function
+    def legacy(x: T.Tensor((32,), T.int32), n: T.int32, threads: T.int32):
+        with T.launch_thread("blockIdx.x", T.ceildiv(n, threads)) as bx:
+            with T.launch_thread("threadIdx.x", threads) as tx:
+                x[tx] = bx
+        with T.launch_thread("blockIdx.x", T.ceildiv(n, threads)) as by:
+            with T.launch_thread("threadIdx.x", threads) as ty:
+                x[ty] = by + 1
+
+    for func in (repeated, legacy):
+        c = _mixed_host_source(func, {"ops": b"user"})
+        name = func.attrs["global_symbol"]
+        guard = c.index(f"{name}_kernel. block.x must be positive")
+        assert guard < c.index("/ threads") and guard < c.index("% threads")
 
 
 def test_launch_templates_keep_images_separate():
@@ -662,6 +694,59 @@ def test_checked_calls_without_cubin(host, tmp_path):
 @pytest.mark.gpu
 @pytest.mark.skipif(sys.platform != "linux" or not env.has_cuda(), reason="requires Linux and CUDA")
 @pytest.mark.parametrize("host", ["c", "llvm"])
+def test_mixed_same_name(host, cubin):
+    """The private device function keeps its symbol even when the cubin exports it."""
+
+    @I.ir_module
+    class Program:
+        @T.function
+        def main(x: T.Tensor((32,), T.float32), y: T.Tensor((32,), T.float32)):
+            T.cuda.launch("add_one", 1, 32, (x, x, 32))
+            Program.add_one(x.data, y.data, 32)
+
+        @T.function(private=True)
+        def add_one(a: T.handle("float32"), b: T.handle("float32"), n: T.int32):
+            T.func_attr({"target": T.target("cuda")})
+            x = T.decl_tensor(a, ty_args=[T.Tensor((32,), T.float32, data=a)])
+            y = T.decl_tensor(b, ty_args=[T.Tensor((32,), T.float32, data=b)])
+            with T.launch_thread("threadIdx.x", 32) as i:
+                if i < n:
+                    y[i] = x[i] * T.float32(2)
+
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
+    ex = tvm_tirx.compile(Program.with_attr("cuda.cubin", cubin), target=target)
+    values = np.arange(32, dtype="float32")
+    dev = tvm_tirx.cuda(0)
+    x = tvm_tirx.runtime.tensor(values, dev)
+    y = tvm_tirx.runtime.empty((32,), "float32", dev)
+    ex["main"](x, y)
+    np.testing.assert_array_equal(y.numpy(), (values + 1) * 2)
+    with pytest.raises(ValueError, match="Ambiguous CUDA kernel"):
+        tvm_tirx.compile(Program.with_attr("cuda.cubin", {"a": cubin, "b": cubin}), target=target)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(sys.platform != "linux" or not env.has_cuda(), reason="requires Linux and CUDA")
+@pytest.mark.parametrize("host", ["c", "llvm"])
+def test_mixed_legacy_zero_extent(host, cubin):
+    @T.function
+    def legacy(x: T.Tensor((1,), T.float32), blocks: T.int32, threads: T.int32):
+        T.cuda.launch("add_one", 1, 1, (x, x, 1))
+        with T.launch_thread("blockIdx.x", blocks) as bx:
+            with T.launch_thread("threadIdx.x", threads) as tx:
+                x[bx + tx] = x[bx + tx] * T.float32(2)
+
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
+    mod = tvm_tirx.IRModule.from_expr(legacy).with_attr("cuda.cubin", cubin)
+    ex = tvm_tirx.compile(mod, target=target)
+    x = tvm_tirx.runtime.tensor(np.zeros(1, dtype="float32"), tvm_tirx.cuda(0))
+    ex["legacy"](x, 0, 0)
+    np.testing.assert_array_equal(x.numpy(), [2])
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(sys.platform != "linux" or not env.has_cuda(), reason="requires Linux and CUDA")
+@pytest.mark.parametrize("host", ["c", "llvm"])
 def test_mixed_launch_thread(host, cubin, tmp_path):
     """A generated kernel must not make the sole user image ambiguous."""
     n = T.dynamic("n", dtype="int32")
@@ -709,7 +794,8 @@ def test_mixed_device_entries(host, cubin, monkeypatch):
         with T.device_entry(
             launch=T.cuda.LaunchConfig(
                 grid=T.ceildiv(n, 32), block=32, stream=stream, dynamic_smem_bytes=shared
-            )
+            ),
+            kernel_attrs=T.cuda.KernelAttributes(min_blocks_per_sm=1),
         ):
             buf = T.alloc_tensor(ty_args=[T.Tensor((32,), T.float32, scope="shared.dyn")])
             tx = T.cuda.thread_idx("x")
@@ -719,6 +805,7 @@ def test_mixed_device_entries(host, cubin, monkeypatch):
                 x[i] = buf[tx]
         with T.device_entry(
             launch=T.cuda.LaunchConfig(grid=T.ceildiv(n, 64), block=64, stream=stream),
+            kernel_attrs=T.cuda.KernelAttributes(max_registers_per_thread=92),
             backend_config={"cuda": {"nvrtc": ["--ftz=false"]}},
         ):
             j = T.cuda.block_idx("x") * 64 + T.cuda.thread_idx("x")

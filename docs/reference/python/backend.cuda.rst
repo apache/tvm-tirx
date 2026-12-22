@@ -179,8 +179,14 @@ length ``n``, using the same ``add_one`` image as above.
 The compiler groups generated kernels by target and backend configuration.
 Each group is compiled once and embedded alongside the referenced user
 images. Both ``T.device_entry`` and ``T.launch_thread`` use the same launch
-lowering as the precompiled entry. Generated kernels have private names,
-so adding device regions leaves the single-image shorthand unchanged.
+lowering as the precompiled entry. The compiler resolves user image names
+before it splits out device functions. A device function and a precompiled
+entry can share a name. For example, ``T.cuda.launch("run", ...)`` selects
+the sole user image even if the module also calls its own ``run`` function.
+
+Device compilation honors ``min_blocks_per_sm``, ``max_blocks_per_cluster``
+and ``max_registers_per_thread`` on generated kernels. Standalone launch
+lowering still rejects ``required_block_size`` and advanced launch attributes.
 
 The two launches above use the same current stream. For an explicit stream,
 pass the same handle to ``T.cuda.launch`` and ``T.cuda.LaunchConfig`` to
@@ -232,9 +238,11 @@ calling thread has no context, the wrapper initializes one on the current
 device. The GPU must support each image that executes.
 
 The wrapper supports device pointers, signed and unsigned 8-, 16-, 32- and
-64-bit integers, FP16, BF16, FP32 and FP64. Grid and block dimensions must
-be positive. A block can contain at most 1024 threads, including when its
-dimensions are computed at run time.
+64-bit integers, FP16, BF16, FP32 and FP64. Grid and block dimensions in
+``T.cuda.launch`` and ``T.cuda.LaunchConfig`` must be positive. Legacy
+``T.launch_thread`` extents of zero default to one, as in the CUDA runtime.
+A block extent used as a divisor must be positive before evaluating the
+dependent expression. A block can contain at most 1024 threads.
 
 * Omit ``stream`` to use the current TVM-FFI stream for the device.
 * Pass ``stream=T.cuda.default_stream()`` to select CUDA's null stream.

@@ -285,13 +285,7 @@ struct __tvm_cuda_frame_guard {
 
     tvm_cuda_launch::PackedLaunchPlan plan(attr->launch_fields, attr->launch_params,
                                            attr->kernel_attrs);
-    TVM_FFI_CHECK_GE(op->args.size(), plan.num_values + 1, ValueError)
-        << "cuda_host kernel call is missing launch arguments";
-    size_t launch_begin = op->args.size() - plan.num_values;
-    if (attr->num_kernel_args >= 0) {
-      TVM_FFI_CHECK_EQ(static_cast<size_t>(attr->num_kernel_args), launch_begin - 1, ValueError)
-          << "cuda_host device argument count disagrees with launch configuration";
-    }
+    size_t launch_begin = plan.LaunchBegin(op->args.size(), attr->num_kernel_args);
     // Every operand, including pointer and floating-point configuration values,
     // is evaluated exactly once in its original order.
     std::vector<std::string> arguments;

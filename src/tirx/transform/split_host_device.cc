@@ -25,7 +25,6 @@
 #include <tvm/ffi/cast.h>
 #include <tvm/ffi/extra/structural_equal.h>
 #include <tvm/ffi/extra/structural_mutate.h>
-#include <tvm/ffi/extra/structural_visit.h>
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/analysis.h>
@@ -904,31 +903,6 @@ Pass SplitHostDevice() {
     UniqueNameSupply global_names(mod->functions.begin(), mod->functions.end(),
                                   [](const auto& kv) { return kv.first->name_hint; });
 
-    // A generated symbol must not shadow a user's named kernel or packed
-    // call. Reserve these names only when the module needs an outlined kernel.
-    bool reserved = false;
-    auto reserve_callees = [&]() {
-      if (reserved) return;
-      reserved = true;
-      ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
-          mod,
-          [](const RegionStmtObj* region) -> ffi::Expected<ffi::WalkResult> {
-            static const Op device_scope = Op::Get("tirx.device_scope");
-            if (region->op.same_as(device_scope) || region->op.same_as(launch_thread_op())) {
-              return ffi::WalkResult::Skip();
-            }
-            return ffi::WalkResult::Advance();
-          },
-          [&](const CallObj* call) -> ffi::Expected<ffi::WalkResult> {
-            if (call->op.same_as(call_ffi_kernel_op()) && !call->args.empty()) {
-              if (auto* name = call->args[0].as<StringImmObj>()) {
-                global_names->ReserveName(name->value, false);
-              }
-            }
-            return ffi::WalkResult::Advance();
-          });
-    };
-
     IRModule device_mod = IRModule(ffi::Map<GlobalVar, BaseFunc>({}));
     IRModule updates = IRModule(ffi::Map<GlobalVar, BaseFunc>({}));
 
@@ -940,8 +914,7 @@ Pass SplitHostDevice() {
         auto global_symbol = func->GetAttr(tvm::attr::kGlobalSymbol);
         auto name_prefix = global_symbol.value_or(gvar->name_hint);
         auto kernel_name = name_prefix + "_kernel";
-        auto var_supply = [&]() -> GlobalVar {
-          reserve_callees();
+        auto var_supply = [&global_names, &kernel_name]() -> GlobalVar {
           return GlobalVar(global_names->FreshName(kernel_name, false));
         };
 
