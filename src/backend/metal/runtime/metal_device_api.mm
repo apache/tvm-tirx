@@ -269,7 +269,7 @@ void MetalWorkspace::CopyDataFromTo(const void* from, size_t from_offset, void* 
         MetalThreadEntry* t = MetalThreadEntry::ThreadLocal();
         // If the staging pool is full, flush pending work so buffers can be reused.
         if (t->StagingPoolNeedsFlush(dev_to)) {
-          s->FlushCommandBuffer();
+          s->Synchronize();
           t->ResetStagingPool(dev_to);
         }
         id<MTLBuffer> staging = t->GetOrCreateStagingBuffer(dev_to, size);
