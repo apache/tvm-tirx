@@ -450,21 +450,24 @@ def render_variant(
     for key, members in itertools.groupby(rendered, key=lambda pair: pair[0].pipe):
         members = list(members)
         if key is None:
-            piped.extend((slot.bracket, text) for slot, text in members)
+            piped.extend(((slot.bracket, slot.brace), text) for slot, text in members)
         else:
             slot = members[0][0]
-            piped.append((slot.bracket, "|".join(text for _, text in members)))
+            piped.append(((slot.bracket, slot.brace), "|".join(text for _, text in members)))
 
     # Adjacent slots naming the same `bracket` are one composite memory operand:
     # `[tensorMap, {c0, c1}]` is a single PTX operand whose members keep their
-    # own registers and constraints.
+    # own registers and constraints. `brace` groups the same way in `{...}`.
     ptx_operands = []
     for key, members in itertools.groupby(piped, key=lambda pair: pair[0]):
         texts = [text for _, text in members]
-        if key is None:
-            ptx_operands.extend(texts)
-        else:
+        bracket, brace = key
+        if bracket is not None:
             ptx_operands.append(f"[{', '.join(texts)}]")
+        elif brace is not None:
+            ptx_operands.append(f"{{{', '.join(texts)}}}")
+        else:
+            ptx_operands.extend(texts)
 
     instr = f"{opcode} {', '.join(ptx_operands)};" if ptx_operands else f"{opcode};"
     if predicated:

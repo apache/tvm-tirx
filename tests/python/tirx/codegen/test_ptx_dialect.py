@@ -3572,6 +3572,18 @@ def test_ptx_sm107f_packed_int_gpu():
     tvm_tirx.testing.run_with_gpu_lock(run_and_check)
 
 
+def test_ptx_mma_block_scale_selectors():
+    """Each scale operand is followed by its own `{byte-id, thread-id}` selector."""
+    from tvm_tirx.backend.cuda.ptx.render import render_variant
+    from tvm_tirx.backend.cuda.ptx.table import TABLE, variants
+
+    for name, imms in (("4x", ("0", "1", "0", "3")), ("1x", ("2", "1", "3", "0"))):
+        entry = TABLE[f"mma_block_scale_{name}"]
+        _, _, source = render_variant(entry, next(iter(variants(entry))), imms=imms)
+        byte_a, thread_a, byte_b, thread_b = imms
+        assert f"%14, {{{byte_a}, {thread_a}}}, %15, {{{byte_b}, {thread_b}}};" in source
+
+
 @requires_nvcc
 @pytest.mark.skipif(not env.has_nvcc_version(13, 4), reason="need nvcc >= 13.4 for sm_107a")
 def test_ptx_tcgen05_shift_codegen():
@@ -4873,7 +4885,7 @@ def test_ptx_all_variants_render_unique():
             _, helper, _ = render_variant(entry, *args, addr_offsets=addr_offsets)
             assert helper not in names, f"address-offset helper name collision: {helper}"
             names.add(helper)
-    assert total == 791315  # update when the table grows or a ptxas gap narrows it
+    assert total == 791843  # update when the table grows or a ptxas gap narrows it
 
 
 def test_ptx_no_instruction_registered_twice():

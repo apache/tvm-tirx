@@ -1134,7 +1134,7 @@ class _Chain_min:
     def __call__(self, *args: Any, pred: Any = None, preserve_dst: bool = False) -> None: ...
 
 class _Chain_mma:
-    """`mma` — 12 entries sharing this mnemonic; PTX puts their difference in the operand list,
+    """`mma` — 14 entries sharing this mnemonic; PTX puts their difference in the operand list,
     so the call selects one. Shapes: (*__operands)
     """
 
@@ -1142,12 +1142,16 @@ class _Chain_mma:
     and_: _Chain_mma
     b1: _Chain_mma
     bf16: _Chain_mma
+    block_scale: _Chain_mma
     col: _Chain_mma
+    e2m1: _Chain_mma
     e4m3: _Chain_mma
     e5m2: _Chain_mma
     f16: _Chain_mma
     f32: _Chain_mma
     f64: _Chain_mma
+    kind__mxf4nvf4: _Chain_mma
+    kind__mxf8f6f4: _Chain_mma
     m16n8k128: _Chain_mma
     m16n8k16: _Chain_mma
     m16n8k256: _Chain_mma
@@ -1169,12 +1173,16 @@ class _Chain_mma:
     s4: _Chain_mma
     s8: _Chain_mma
     satfinite: _Chain_mma
+    scale_vec__1X: _Chain_mma
+    scale_vec__4X: _Chain_mma
     sp: _Chain_mma
     sp__ordered_metadata: _Chain_mma
     sync: _Chain_mma
     tf32: _Chain_mma
     u4: _Chain_mma
     u8: _Chain_mma
+    ue4m3: _Chain_mma
+    ue8m0: _Chain_mma
     xor: _Chain_mma
     def __call__(self, *args: Any, pred: Any = None, preserve_dst: bool = False) -> None: ...
 

@@ -339,6 +339,10 @@ class OperandSlot:
     # tensorCoords]` is a single PTX operand holding a 64-bit pointer and an
     # .s32 coordinate vector that have no single-register encoding.
     bracket: str | None = None
+    # The same grouping in curly braces, for operands of different kinds that PTX
+    # writes as one tuple, such as the `{byte-id, thread-id}` scale selector of a
+    # block-scaled `mma`.
+    brace: str | None = None
     # A pipe-joined operand pair: adjacent slots naming the same `pipe` render
     # as one PTX operand written `p|q`, each keeping its own C parameter,
     # constraint and bridge. Same idea as `bracket` above, different separator
@@ -2192,7 +2196,7 @@ def _check_tcgen05_cp(m):
 _MMA_BITS = {
     "f16": 16, "bf16": 16, "tf32": 32, "f32": 32, "f64": 64, "s32": 32,
     "u8": 8, "s8": 8, "u4": 4, "s4": 4, "b1": 1,
-    "e4m3": 8, "e5m2": 8,
+    "e4m3": 8, "e5m2": 8, "e2m1": 4,
 }  # fmt: skip
 
 
@@ -10932,6 +10936,49 @@ _ENTRIES = [
             OperandSlot("c", dtype="u32", lanes=_mma_lanes("c")),
         ),
     ),
+    # The block-scaled lines of ISA 9.7.16.5.14 (`D = (A * scale_A) * (B * scale_B) + C`,
+    # semantics in 9.7.16.3). Each scale operand is a .b32 of packed scale bytes followed by
+    # the selector `{byte-id, thread-id}`: which byte of it, and which thread(s) of each quad,
+    # contribute. The valid byte ids depend on `.scale_vec` (Table 46), so each vector size is
+    # its own entry.
+    *[
+        InstructionEntry(
+            name=f"mma_block_scale_{vec.lower()}",
+            mnemonic="mma",
+            slots=(
+                ModifierSlot("sync", ("sync",)),
+                ModifierSlot("aligned", ("aligned",)),
+                ModifierSlot("shape", (shape,)),
+                ModifierSlot("alayout", ("row",)),
+                ModifierSlot("blayout", ("col",)),
+                ModifierSlot("kind", (f"kind::{kind}",)),
+                ModifierSlot("block_scale", ("block_scale",)),
+                ModifierSlot("scale_vec", (f"scale_vec::{vec}",)),
+                ModifierSlot("dtype", ("f32",)),
+                ModifierSlot("atype", types),
+                ModifierSlot("btype", types),
+                ModifierSlot("ctype", ("f32",)),
+                ModifierSlot("stype", stypes),
+            ),
+            cert_arch="sm_120a",
+            operands=(
+                OperandSlot("d", rw="w", dtype="f32", lanes=_mma_lanes("d")),
+                OperandSlot("a", dtype="u32", lanes=_mma_lanes("a")),
+                OperandSlot("b", dtype="u32", lanes=_mma_lanes("b")),
+                OperandSlot("c", dtype="f32", lanes=_mma_lanes("c")),
+                OperandSlot("scale_a", dtype="u32"),
+                OperandSlot("byte_id_a", kind="imm", choices=byte_ids, brace="sel_a"),
+                OperandSlot("thread_id_a", kind="imm", choices=("0", "1"), brace="sel_a"),
+                OperandSlot("scale_b", dtype="u32"),
+                OperandSlot("byte_id_b", kind="imm", choices=byte_ids, brace="sel_b"),
+                OperandSlot("thread_id_b", kind="imm", choices=("0", "1", "2", "3"), brace="sel_b"),
+            ),
+        )
+        for vec, shape, kind, types, stypes, byte_ids in (
+            ("4X", "m16n8k64", "mxf4nvf4", ("e2m1",), ("ue4m3", "ue8m0"), ("0",)),
+            ("1X", "m16n8k32", "mxf8f6f4", ("e4m3", "e5m2"), ("ue8m0",), ("0", "1", "2", "3")),
+        )
+    ],
     InstructionEntry(  # mma.sync.aligned.m8n8k4.alayout.blayout.f32.f16.f16.f16
         # The one dense mma line whose .dtype and .ctype differ. The
         # half-precision syntax line of 9.7.16.5.14 quantifies both ends
@@ -11306,9 +11353,9 @@ _ENTRIES = [
     # instruction 'mma': unexpected value '1', expected to be 0").
     #
     # NOT REGISTERED:
-    # - The `.block_scale` lines (.kind::mxf4 / .mxf4nvf4 / .mxf8f6f4): they add
-    #   scale-a/scale-b data plus `{byte-id, thread-id}` selector tuples, an
-    #   operand shape no caller needs yet.
+    # - The `.block_scale` lines of `mma.sp`, and those of `mma` with `.scale_vec::2X`
+    #   or with `.e3m2` / `.e2m3` / `.e2m1` under `.kind::mxf8f6f4`: no caller needs
+    #   them yet. The dense 4X FP4 and 1X FP8 lines are `mma_block_scale_*` above.
     # - The `.kind::f8f6f4` line, whose multiplicands mix 4- and 6-bit types in
     #   one .b32 group: same story, no call site.
     *[
