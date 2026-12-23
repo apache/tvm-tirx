@@ -18,10 +18,37 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from pkgutil import extend_path
 
-__path__ = extend_path(__path__, __name__)  # type: ignore[name-defined]
 
-from .loader import is_loaded, load
+def _extend_backend_namespace_path(path: list[str]) -> list[str]:
+    """Append out-of-tree ``tvm_tirx/backend`` directories found on ``sys.path``.
+
+    ``pkgutil.extend_path`` only inspects the parent ``tvm_tirx.__path__``; because
+    top-level ``tvm_tirx`` is not a namespace package, plugins installed in a
+    different directory (e.g. editable installs or separate site-packages) would
+    otherwise be invisible to ``tvm_tirx.backend.<vendor>`` imports.
+    """
+    out = list(path)
+    seen = {os.path.realpath(p) for p in out}
+    for entry in sys.path:
+        if not isinstance(entry, str) or not entry:
+            continue
+        candidate = os.path.join(entry, "tvm_tirx", "backend")
+        if os.path.isdir(candidate):
+            real = os.path.realpath(candidate)
+            if real not in seen:
+                seen.add(real)
+                out.append(candidate)
+    return out
+
+
+__path__ = _extend_backend_namespace_path(
+    extend_path(__path__, __name__)  # type: ignore[name-defined]
+)
+
+from .loader import is_loaded, load  # noqa: E402
 
 __all__ = ["is_loaded", "load"]
