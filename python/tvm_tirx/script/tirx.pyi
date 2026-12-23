@@ -14,7 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-"""Generated stub for T.ptx — do not edit.
+"""Generated stub for T.ptx and T.cuda — do not edit.
 
 Regenerate:
   python -m tvm_tirx.backend.cuda.ptx.gen_stubs -o python/tvm_tirx/script/tirx.pyi
@@ -23,6 +23,8 @@ Regenerate:
 from typing import Any
 
 from tvm_tirx.backend.cuda import script as cuda
+
+__all__ = ["cuda", "ptx"]
 
 class _Chain_abs:
     """`abs` — 3 entries sharing this mnemonic; PTX puts their difference in the operand list,
