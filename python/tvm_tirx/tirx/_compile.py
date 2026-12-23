@@ -167,6 +167,8 @@ def compile(  # pylint: disable=redefined-builtin
     mod : Union[Function, IRModule]
         The input to be compiled. A CUDA host module can set ``cuda.cubin``
         to raw cubin bytes or a mapping from image symbols to cubin bytes.
+        Set ``cuda.standalone`` to True to embed generated CUDA kernels
+        without supplying a precompiled image.
         CUDA device regions in the same module are compiled and embedded alongside them.
     target : Optional[Union[str, Target]]
         The target for compilation, including backend configuration defaults.

@@ -28,12 +28,17 @@ from .host import _cuda_binary, _validate_cubin
 
 
 def _requires_cuda_host(mod):
-    """Only images and checked calls opt into native CUDA host compilation."""
+    """Select native CUDA hosts before splitting out generated kernels."""
     from tvm_ffi import get_global_func
 
-    return "cuda.cubin" in mod.attrs or get_global_func(
-        "tirx.backend.cuda.transform.HasCheckedCalls"
-    )(mod)
+    standalone = mod.attrs["cuda.standalone"] if "cuda.standalone" in mod.attrs else None
+    if standalone is not None and not isinstance(standalone, bool):
+        raise TypeError("cuda.standalone must be a boolean")
+    return (
+        standalone
+        or "cuda.cubin" in mod.attrs
+        or get_global_func("tirx.backend.cuda.transform.HasCheckedCalls")(mod)
+    )
 
 
 def _prepare_cuda_host(mod, target, host):
@@ -51,6 +56,8 @@ def _prepare_cuda_host(mod, target, host):
     if mod.get_attr("external_mods"):
         raise ValueError("Direct CUDA host objects cannot import external runtime modules")
 
+    if "cuda.standalone" in mod.attrs:
+        mod = mod.without_attr("cuda.standalone")
     images = {}
     if "cuda.cubin" in mod.attrs:
         images = _cubin_images(mod.attrs["cuda.cubin"])
