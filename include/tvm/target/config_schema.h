@@ -216,11 +216,10 @@ class ConfigSchema {
     if (info.flags & kTVMFFIFieldFlagBitMaskHasDefault) {
       e.has_default = true;
       e.default_from_factory = (info.flags & kTVMFFIFieldFlagBitMaskDefaultFromFactory) != 0;
+      // DefaultValue::Apply and DefaultFactory::Apply populate info.default_value_or_factory via
+      // AnyView::CopyToTVMFFIAny() (non-owning), so CopyFromTVMFFIAny acquires e.default_value's
+      // own reference without needing to release an extra ref on info.
       e.default_value = ffi::AnyView::CopyFromTVMFFIAny(info.default_value_or_factory);
-      // Release the extra ref created by CopyToTVMFFIAny in Apply
-      if (info.default_value_or_factory.type_index >= TVMFFITypeIndex::kTVMFFIStaticObjectBegin) {
-        ffi::detail::ObjectUnsafe::DecRefObjectHandle(info.default_value_or_factory.v_obj);
-      }
     }
     return e;
   }

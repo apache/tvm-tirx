@@ -23,6 +23,8 @@
 #include <tvm/ffi/string.h>
 #include <tvm/target/config_schema.h>
 
+#include <vector>
+
 using namespace tvm;
 namespace refl = tvm::ffi::reflection;
 
@@ -291,4 +293,44 @@ TEST(ConfigSchema, CanonicalizerWithDefaults) {
   ffi::Map<ffi::String, ffi::Any> config = {};
   auto resolved = schema.Resolve(config);
   ASSERT_EQ(resolved.at("threads").cast<int64_t>(), 8);
+}
+
+// Heap-allocated object defaults and default factories must remain alive after def_option returns
+TEST(ConfigSchema, ObjectDefaultValueAndFactoryLifetime) {
+  ConfigSchema schema;
+  schema.def_option<ffi::String>("long_name",
+                                 refl::DefaultValue(ffi::String("heap_allocated_default_name")));
+  schema.def_option<ffi::Array<ffi::String>>(
+      "features", refl::DefaultValue(ffi::Array<ffi::String>{"basic", "simd"}));
+  schema.def_option<ffi::Map<ffi::String, int64_t>>(
+      "limits", refl::DefaultValue(ffi::Map<ffi::String, int64_t>{{"lanes", 32}, {"warps", 4}}));
+  schema.def_option<ffi::Array<ffi::String>>(
+      "dynamic_tags",
+      refl::DefaultFactory(ffi::Function::FromTyped([]() -> ffi::Any {
+        return ffi::Array<ffi::String>{"generated_tag"};
+      })));
+
+  // Churn heap allocations between option registration and resolution.
+  std::vector<ffi::Array<ffi::String>> churn;
+  for (int i = 0; i < 16; ++i) {
+    churn.push_back(ffi::Array<ffi::String>{"churn_a", "churn_b"});
+  }
+
+  for (int iter = 0; iter < 3; ++iter) {
+    auto resolved = schema.Resolve({});
+    ASSERT_EQ(resolved.at("long_name").cast<ffi::String>(), "heap_allocated_default_name");
+
+    auto features = resolved.at("features").cast<ffi::Array<ffi::String>>();
+    ASSERT_EQ(features.size(), 2);
+    ASSERT_EQ(features[0], "basic");
+    ASSERT_EQ(features[1], "simd");
+
+    auto limits = resolved.at("limits").cast<ffi::Map<ffi::String, int64_t>>();
+    ASSERT_EQ(limits.at("lanes"), 32);
+    ASSERT_EQ(limits.at("warps"), 4);
+
+    auto dynamic_tags = resolved.at("dynamic_tags").cast<ffi::Array<ffi::String>>();
+    ASSERT_EQ(dynamic_tags.size(), 1);
+    ASSERT_EQ(dynamic_tags[0], "generated_tag");
+  }
 }
