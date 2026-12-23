@@ -554,9 +554,12 @@ def test_standalone_selection():
     from tvm_tirx.backend.cuda.host_object import _requires_cuda_host
 
     mod = tvm_tirx.IRModule()
+    assert mod.get_attr("cuda.standalone") is None
     assert not _requires_cuda_host(mod)
-    assert not _requires_cuda_host(mod.with_attr("cuda.standalone", False))
-    assert _requires_cuda_host(mod.with_attr("cuda.standalone", True))
+    for flag in (False, True):
+        marked = mod.with_attr("cuda.standalone", flag)
+        assert marked.get_attr("cuda.standalone") is flag
+        assert _requires_cuda_host(marked) is flag
     with pytest.raises(TypeError, match="boolean"):
         _requires_cuda_host(mod.with_attr("cuda.standalone", "false"))
 

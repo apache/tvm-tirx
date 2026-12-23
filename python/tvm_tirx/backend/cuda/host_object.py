@@ -31,7 +31,7 @@ def _requires_cuda_host(mod):
     """Select native CUDA hosts before splitting out generated kernels."""
     from tvm_ffi import get_global_func
 
-    standalone = mod.attrs["cuda.standalone"] if "cuda.standalone" in mod.attrs else None
+    standalone = mod.get_attr("cuda.standalone")
     if standalone is not None and not isinstance(standalone, bool):
         raise TypeError("cuda.standalone must be a boolean")
     return (
