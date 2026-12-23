@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import typing as _typing
 from dataclasses import dataclass as _dataclass
 
 from tvm_tirx import ir as _ir
@@ -92,12 +93,10 @@ class _Kernel:
     args: tuple[str, ...]
 
     def check(self, operands):
-        from tvm_tirx.script.ir_builder.stmt import _as_expr
-
         if len(operands) != len(self.args):
             raise TypeError(f"{self.name} expects {len(self.args)} arguments, got {len(operands)}")
         for index, (arg, expected) in enumerate(zip(operands, self.args), 1):
-            ty = _as_expr(arg).ty
+            ty = arg.ty
             actual = "handle" if isinstance(ty, _ir.PtrType) else str(getattr(ty, "dtype", ty))
             if actual != expected:
                 raise TypeError(f"{self.name} argument {index} expects {expected}, got {actual}")
@@ -158,9 +157,11 @@ def launch(
     if not isinstance(args, tuple | list | Array):
         raise TypeError(f"{kernel} expects an argument sequence. Use (arg,) for one argument.")
     operands = [_kernel_arg(kernel, i, arg) for i, arg in enumerate(args, 1)]
+    call = call_ffi_kernel(kernel, *operands, launch=config)
     if ref is not None:
-        ref.check(operands)
-    return call_ffi_kernel(kernel, *operands, launch=config)
+        # Check the converted IR operands, excluding the symbol and launch fields.
+        ref.check(call.args[1 : 1 + len(operands)])
+    return call
 
 
 class _CpAsyncRaw:
@@ -363,6 +364,11 @@ class PTXNamespace(_PTXNamespace):
     def _family(self, token):
         chain = super()._family(token)
         return None if chain is None else _ScriptInstrChain(chain._cands)
+
+
+if _typing.TYPE_CHECKING:
+    # The operator names installed below are only known at runtime.
+    def __getattr__(name: str) -> _typing.Any: ...
 
 
 _init_exposed_op_api("tirx.cuda", __name__, wrapper=_auto_emit_void_call)

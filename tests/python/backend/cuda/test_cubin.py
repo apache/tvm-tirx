@@ -57,6 +57,7 @@ def test_checked_cuda_dot_syntax():
     @T.function
     def dot(ptr: T.handle) -> T.int32:
         T.cuda.driver.cuInit(0)
+        T.cuda.runtime.cudaGetLastError()
         T.cuda.driver.cuCtxGetCurrent(ptr)
         device = T.cuda.driver.cuDeviceGet(0)
         T.cuda.runtime.cudaSetDevice(device)
@@ -65,6 +66,7 @@ def test_checked_cuda_dot_syntax():
     @T.function
     def named(ptr: T.handle) -> T.int32:
         T.cuda.driver("cuInit", 0)
+        T.cuda.runtime("cudaGetLastError")
         T.cuda.driver("cuCtxGetCurrent", ptr)
         device = T.cuda.driver("cuDeviceGet", 0, out="int32")
         T.cuda.runtime("cudaSetDevice", device)
