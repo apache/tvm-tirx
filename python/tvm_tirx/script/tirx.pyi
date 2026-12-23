@@ -22,6 +22,8 @@ Regenerate:
 
 from typing import Any
 
+from tvm_tirx.backend.cuda import script as cuda
+
 class _Chain_abs:
     """`abs` — 3 entries sharing this mnemonic; PTX puts their difference in the operand list,
     so the call selects one. Shapes: (d, a)

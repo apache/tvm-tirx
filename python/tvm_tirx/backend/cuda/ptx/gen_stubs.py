@@ -162,6 +162,8 @@ def generate() -> str:
         "",
         "from typing import Any",
         "",
+        "from tvm_tirx.backend.cuda import script as cuda",
+        "",
     ]
     families: dict[str, list[InstructionEntry]] = {}
     for entry in TABLE.values():
