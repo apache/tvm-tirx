@@ -24,9 +24,8 @@ helpers can insert reusable statements, and compile-time parameters can
 produce specialized kernels. These choices determine the program before it
 runs on the GPU; runtime parameters supply data to the resulting program.
 
-This guide shows these three techniques: capturing Python values in kernel
-generators, reusing code with ``@T.inline``, and specializing ``@T.jit``
-functions.
+This guide covers Python kernel generators, reusable ``@T.inline`` code,
+``@T.jit`` specialization and runtime dispatch among compiled variants.
 
 To define and specialize kernels using these techniques, start with the
 following imports:
@@ -113,3 +112,61 @@ an ordinary TIRx function with 256 fixed in its parameter types, launch
 configuration, and bounds check, and it compiles with ``tvm_tirx.compile`` like
 any other function. The annotations refer to ``N`` before it has a value, which
 is why the file starts with ``from __future__ import annotations``.
+
+Selecting a Specialization at Runtime
+-------------------------------------
+
+Use ``.dispatch`` to compile a finite set of implementations behind one host
+entry. The following example supports two element types and two lengths. It
+builds all four variants ahead of time. Each supported length is a multiple
+of the block size, so the kernel needs no tail check.
+
+.. literalinclude:: ../../examples/programming_guides/metaprogramming.py
+   :language: python
+   :start-after: # [dispatch.begin]
+   :end-before: # [dispatch.end]
+
+The host distinguishes these variants by the dtype and length of ``x``.
+It checks ``y`` against the selected signature before launching. Dimensions
+that stay symbolic across all variants can still vary at runtime.
+
+The signatures must differ in observable tensor dtypes or constant dimensions.
+For example, two tile sizes with identical signatures are ambiguous. Supply
+a policy using local dispatch in that case.
+
+Local Dispatch
+~~~~~~~~~~~~~~
+
+Use ``with T.dispatch(selector, cases) as value`` to specialize part of a host
+function. The selector is evaluated once when control reaches the region.
+The frontend builds one body per case with a constant bound to ``value``.
+A matching branch runs once and control continues after the region.
+An unsupported key raises a ``ValueError``.
+
+.. literalinclude:: ../../examples/programming_guides/metaprogramming.py
+   :language: python
+   :start-after: # [local-dispatch.begin]
+   :end-before: # [local-dispatch.end]
+
+Here ``sizes[dt]`` is a Python lookup during construction. The float32 branch
+only builds the length-128 specialization. The same three cases can also
+be written as a table.
+
+.. code-block:: python
+
+   pairs = [(T.float16, 64), (T.float16, 128), (T.float32, 128)]
+   with T.dispatch((x.dtype, x.shape[-1]), pairs) as (dt, size):
+       add_one(x, y, DT=dt, N=size)
+
+Separate independent choices into successive local regions to avoid
+building their cross product. Use ordinary ``if`` statements to express
+ranges or a generic fallback. Duplicate cases are rejected during construction.
+
+``T.TensorView`` borrows a tensor descriptor at a public host entry. It exposes
+``dtype`` for selection, ``ndim``, and constant-axis indexing of ``shape`` and
+explicit ``strides``. The typed template provides the element access contract.
+A call supplies runtime arguments positionally and constexpr values by keyword.
+The host checks the signature and binds the existing storage without copying it.
+The initial implementation inlines void templates with byte-addressable tensor
+elements and scalar or pointer arguments. Function-level attributes requiring
+a separate call boundary are unsupported.

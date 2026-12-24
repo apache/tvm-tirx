@@ -98,3 +98,48 @@ a = torch.arange(256, dtype=torch.float32, device="cuda")
 b = torch.empty_like(a)
 tvm_tirx.compile(add_one_256, target="cuda")(a, b)
 torch.testing.assert_close(b, a + 1)
+
+
+# [dispatch.begin]
+@T.jit
+def add_one(
+    x: T.Tensor((N,), DT),
+    y: T.Tensor((N,), DT),
+    *,
+    DT: T.constexpr,
+    N: T.constexpr,
+):
+    with T.device_entry(launch=T.cuda.LaunchConfig(grid=N // 32, block=32)):
+        i = T.cuda.block_idx("x") * 32 + T.cuda.thread_idx("x")
+        y[i] = x[i] + T.Cast(DT, 1)
+
+
+types = [T.float16, T.float32]
+program = add_one.dispatch(DT=types, N=[64, 128])
+run = tvm_tirx.compile(program, target="cuda")
+for dtype in [torch.float16, torch.float32]:
+    x = torch.arange(64, device="cuda", dtype=dtype)
+    y = torch.empty_like(x)
+    run(x, y)
+    torch.testing.assert_close(y, x + 1)
+# [dispatch.end]
+
+
+# [local-dispatch.begin]
+sizes = {T.float16: [64, 128], T.float32: [128]}
+
+
+@T.function
+def sparse(x: T.TensorView, y: T.TensorView):
+    with T.dispatch(x.dtype, types) as dt:
+        with T.dispatch(x.shape[-1], sizes[dt]) as size:
+            add_one(x, y, DT=dt, N=size)
+
+
+run_sparse = tvm_tirx.compile(sparse, target="cuda")
+# [local-dispatch.end]
+for dtype in [torch.float16, torch.float32]:
+    x = torch.arange(128, device="cuda", dtype=dtype)
+    y = torch.empty_like(x)
+    run_sparse(x, y)
+    torch.testing.assert_close(y, x + 1)
