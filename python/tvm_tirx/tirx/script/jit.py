@@ -344,6 +344,9 @@ class JITFunction:
         no constexpr defaults exist. Selected None optional values retain parameters
         and skip their original annotations. Source and builder exceptions propagate unchanged.
         """
+        return self._specialize(const_args)
+
+    def _specialize(self, const_args, builders=None):
         from tvm_tirx.script.parser.entry import parse
 
         specializable_names = self.constexpr_names | self.optional_names
@@ -395,6 +398,7 @@ class JITFunction:
                 "persistent": self.persistent,
             },
             _const_args=const_args,
+            _jit_builders=builders,
             check_well_formed=self.check_well_formed,
         )
         setattr(function, "__name__", self.func.__name__)

@@ -20,7 +20,6 @@
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/prim/expr.h>
-#include <tvm/tirx/function.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
@@ -51,9 +50,6 @@ namespace transform {
 
 Pass SkipAssert() {
   auto pass_func = [](Function f, IRModule m, PassContext ctx) {
-    // TensorView checks guard descriptor dereferences and establish the selected
-    // specialization's type. They must survive optional assertion removal.
-    if (f->GetAttr(attr::kTensorViewParams)) return f;
     auto* n = f.CopyOnWrite();
     n->body = ffi::make_object<AssertSkipper>()
                   ->Mutate(n->body, InplaceMode::kAllow)

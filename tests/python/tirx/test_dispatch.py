@@ -229,6 +229,8 @@ def test_metadata():
 
 @llvm
 def test_required_guards_survive_disable_assert():
+    import ctypes
+
     @T.function
     def choose(k: T.int32, y: T.Tensor((1,), T.int32)):
         with T.dispatch(k, [1, 2]) as value:
@@ -240,6 +242,10 @@ def test_required_guards_survive_disable_assert():
     out = tx.runtime.tensor(np.zeros(1, dtype="int32"))
     with pytest.raises(ValueError, match="Unsupported dispatch"):
         scalar(3, out)
+    # An opaque pointer is not a DLTensor, even for a typed output of a scalar dispatch.
+    storage = ctypes.create_string_buffer(128)
+    with pytest.raises(TypeError, match="Tensor"):
+        scalar(1, ctypes.cast(storage, ctypes.c_void_p))
     with pytest.raises(TypeError, match="Tensor"):
         typed(None, out)
     with pytest.raises(TypeError, match="dtype"):
@@ -317,3 +323,240 @@ def test_failing_leaf_does_not_fall_through():
     assert x.numpy()[0] == 0
     exe(x, False)
     assert x.numpy()[0] == 42
+
+
+@llvm
+def test_shape_guard_is_lazy():
+    @T.function
+    def choose(x: T.TensorView, y: T.Tensor((1,), T.int64)):
+        y[0] = T.if_then_else(
+            x.ndim == 0,
+            T.int64(1),
+            T.if_then_else(x.shape[0] == 2, x.shape[-1], x.strides[0]),
+        )
+
+    y = tx.runtime.empty((1,), "int64")
+    with tx.ir.transform.PassContext(config={"tirx.disable_assert": True}):
+        exe = tx.compile(choose, target="llvm")
+    for shape, expected in [((), 1), ((2, 5), 5), ((4, 3), 3)]:
+        exe(tx.runtime.empty(shape, "float32"), y)
+        assert y.numpy()[0] == expected
+
+
+@llvm
+def test_only_required_checks_survive():
+    @T.jit
+    def checked(x: T.Tensor((N,), T.int32), *, N: T.constexpr):
+        assert x[0] > 0, "optional user assertion"
+        x[0] = N
+
+    @T.function
+    def select(x: T.TensorView, key: T.int8):
+        with T.dispatch(key, [1, 2]) as size:
+            checked(x, N=size)
+
+    with tx.ir.transform.PassContext(config={"tirx.disable_assert": True}):
+        exe = tx.compile(select, target="llvm")
+    x = tx.runtime.tensor(np.zeros(1, dtype="int32"))
+    for bad in [257, -255]:
+        with pytest.raises(ValueError, match="out of range"):
+            exe(x, bad)
+    with pytest.raises(ValueError, match="shape"):
+        exe(x, 2)
+    assert x.numpy()[0] == 0
+    exe(x, 1)
+    assert x.numpy()[0] == 1
+
+
+def test_device_scope_rejects_host_selection():
+    with pytest.raises(ValueError, match="host scope"):
+
+        @T.function
+        def metadata(x: T.TensorView):
+            with T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=1)):
+                T.evaluate(x.ndim)
+
+    with pytest.raises(ValueError, match="host scope"):
+
+        @T.function
+        def select(k: T.int32):
+            with T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=1)):
+                with T.dispatch(k, [1, 2]) as v:
+                    T.evaluate(v)
+
+
+def test_verify_device_access_after_binding():
+    from tvm_tirx.tirx.compilation_pipeline import tirx_pipeline
+
+    @T.jit
+    def bad(x: T.Tensor((N,), T.int32), *, N: T.constexpr):
+        x[0] = N
+
+    @T.function
+    def local(k: T.int32, x: T.TensorView):
+        with T.dispatch(k, [1, 2]) as size:
+            bad(x, N=size)
+
+    target = tx.target.Target({"kind": "cuda", "arch": "sm_80"}, host="llvm")
+    pipeline, _, _ = tirx_pipeline(prepare_only=True, target=target)
+    for f in [bad.specialize(N=1), bad.dispatch(N=[1, 2]), local]:
+        with pytest.raises(RuntimeError, match="outside a GPU kernel scope"):
+            pipeline(tx.IRModule({"main": f}))
+
+
+@llvm
+def test_shared_shapes_and_fallback():
+    @T.jit
+    def same(
+        x: T.Tensor((M, N), DT),
+        y: T.Tensor((N, M), T.int32),
+        scale: T.int32,
+        *,
+        DT: T.constexpr,
+        M: T.constexpr,
+        N: T.constexpr,
+    ):
+        y[0, 0] = scale * M + N
+
+    choices = [2, 3, 4]
+    func = same.dispatch(DT=types, M=choices, N=choices)
+    # Two alignment checks per dtype, independent of the number of shapes.
+    assert func.script().count("Misaligned Tensor data") == 2 * len(types)
+    exe = tx.compile(func, target="llvm")
+    for m in choices:
+        for size in choices:
+            x = tx.runtime.empty((m, size), "float32")
+            y = tx.runtime.empty((size, m), "int32")
+            exe(x, y, 10)
+            assert y.numpy()[0, 0] == m * 10 + size
+            with pytest.raises(ValueError, match="shape"):
+                exe(x, tx.runtime.empty((size, m + 1), "int32"), 10)
+
+    @T.jit
+    def related(x: T.Tensor((N,), T.int32), y: T.Tensor((N + 1,), T.int32), *, N: T.constexpr):
+        y[N] = N
+
+    # N+1 is correlated with the selector, but cannot use the selector as its extent.
+    run = tx.compile(related.dispatch(N=choices), target="llvm")
+    x = tx.runtime.empty((2,), "int32")
+    with pytest.raises(ValueError, match="shape"):
+        run(x, tx.runtime.empty((4,), "int32"))
+    y = tx.runtime.empty((3,), "int32")
+    run(x, y)
+    assert y.numpy()[2] == 2
+
+
+def test_batch_transpilation(monkeypatch):
+    from tvm_tirx.script.parser import entry
+
+    count = 0
+    acquire = entry.acquire_source
+
+    @T.jit
+    def stamp(x: T.Tensor((N,), T.int32), *, N: T.constexpr):
+        x[0] = N
+
+    def record(*args, **kwargs):
+        nonlocal count
+        if args[0] is stamp.func:
+            count += 1
+        return acquire(*args, **kwargs)
+
+    monkeypatch.setattr(entry, "acquire_source", record)
+    stamp.dispatch(N=range(1, 17))
+    assert count == 1
+    stamp.dispatch(N=range(1, 17))
+    assert count == 1
+    stamp.specialize(N=17)
+    assert count == 2
+
+
+def test_shared_kernel_preserves_launch_operands():
+    import tvm_ffi
+
+    @T.jit
+    def store(x: T.Tensor((128,), T.int32), *, G: T.constexpr, B: T.constexpr):
+        with T.device_entry(launch=T.cuda.LaunchConfig(grid=G, block=B)):
+            x[T.cuda.thread_idx("x")] = 42
+
+    @T.function
+    def run(k: T.int32, x: T.TensorView):
+        with T.dispatch(k, [1, 2]) as g:
+            store(x, G=g, B=32)
+        store(x, G=1, B=64)
+
+    target = tx.target.Target({"kind": "cuda", "arch": "sm_80"}, host="llvm")
+    tr = tx.tirx.transform
+    mod = tx.ir.transform.Sequential(
+        [tr.BindTarget(target), tr.TileDispatch(), tr.LowerTensorLayouts(), tr.SplitHostDevice()]
+    )(tx.IRModule({"main": run}))
+    devices = [f for f in mod.functions.values() if f.attrs.get("calling_conv") == 2]
+    assert len(devices) == 2
+    calls = []
+
+    def collect(node):
+        if isinstance(node, tx.ir.Call) and getattr(node.op, "name", "") == "tirx.call_ffi_kernel":
+            calls.append(node)
+
+    tvm_ffi.structural_walk(mod["main"], collect)
+    assert len(calls) == 3
+    assert calls[0].args[0].value == calls[1].args[0].value != calls[2].args[0].value
+    assert [int(call.args[1 + call.attrs.num_kernel_args]) for call in calls] == [1, 2, 1]
+
+
+@llvm
+def test_nested_scalar_selection_and_while():
+    @T.jit
+    def tag(x: T.Tensor((N,), T.int32), flag: T.int32, *, N: T.constexpr):
+        with T.dispatch(flag, [1, 2]) as value:
+            x[0] = value + N
+
+    exe = tx.compile(tag.dispatch(N=[8, 16]), target="llvm")
+    x = tx.runtime.tensor(np.zeros(8, dtype="int32"))
+    with pytest.raises(ValueError, match="out of range"):
+        exe(x, 2**32 + 1)
+    exe(x, 1)
+    assert x.numpy()[0] == 9
+
+    @T.function
+    def loop(x: T.TensorView, y: T.Tensor((1,), T.int64)):
+        y[0] = T.int64(0)
+        while y[0] < T.if_then_else(x.ndim > 0, x.shape[-1], T.int64(0)):
+            y[0] = y[0] + T.int64(1)
+
+    run = tx.compile(loop, target="llvm")
+    out = tx.runtime.empty((1,), "int64")
+    for shape, expected in [((), 0), ((2, 3), 3)]:
+        run(tx.runtime.empty(shape, "int32"), out)
+        assert out.numpy()[0] == expected
+
+
+@llvm
+def test_large_stride_does_not_wrap():
+    import tvm_ffi
+
+    @T.jit
+    def metadata_only(x: T.Tensor((N,), T.int32), *, N: T.constexpr):
+        T.evaluate(0)
+
+    # No element access. A 64-bit stride must not alias the compact stride 1.
+    data = np.empty(32, dtype="int32")
+    start = (-data.ctypes.data % 64) // data.itemsize
+    view = np.lib.stride_tricks.as_strided(data[start:], (2,), ((2**32 + 1) * data.itemsize,))
+    tensor = tvm_ffi.from_dlpack(view)
+    for entry in [metadata_only.specialize(N=2), metadata_only.dispatch(N=[2, 4])]:
+        with pytest.raises(ValueError, match="strides"):
+            tx.compile(entry, target="llvm")(tensor)
+
+    @T.jit
+    def matrix(x: T.Tensor((N, N), T.int32), *, N: T.constexpr):
+        T.evaluate(0)
+
+    # The logical size wraps to zero in int32. Check alignment without touching data.
+    size = 65536
+    shape_only = np.lib.stride_tricks.as_strided(
+        data[start + 1 :], (size, size), (size * data.itemsize, data.itemsize)
+    )
+    check = tx.compile(matrix.dispatch(N=[2, size]), target="llvm")
+    with pytest.raises(ValueError, match="Misaligned"):
+        check(tvm_ffi.from_dlpack(shape_only))

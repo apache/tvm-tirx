@@ -133,10 +133,16 @@ class TVMFFIABIBuilder {
    *
    * Statements are routed to init_nest_, asserts_, or decl_tensors_.
    */
-  void DecodeAllParams(const ffi::Array<int64_t>& tensor_views = {});
+  void DecodeAllParams(const ffi::Array<int64_t>& tensor_views = {},
+                       const ffi::Array<int64_t>& dispatch_keys = {});
 
   /*! \brief Instantiate a void specialization with already decoded descriptors and scalars. */
   static SeqStmt BindSpecialization(Function func, const ffi::Array<Expr>& args);
+
+  /*! \brief Bind a compact signature shared by a finite set of static shapes. */
+  static ffi::Optional<ffi::Tuple<SeqStmt, ffi::Array<PrimExpr>, ffi::Array<SeqStmt>>> TryBindGroup(
+      const ffi::Array<Function>& functions, const ffi::Array<Expr>& args,
+      const ffi::Array<ffi::Array<int64_t>>& columns);
 
   /*!
    * \brief Finalize and consume the binder, returning generated statements and definitions.
@@ -152,6 +158,8 @@ class TVMFFIABIBuilder {
  private:
   TVMFFIABIBuilder(const ffi::String& func_name, const ffi::Array<Var>& params,
                    const PrimExpr& device_type, const PrimExpr& device_id);
+  static ffi::Array<Stmt> BindInputs(ffi::String name, const ffi::Array<Var>& params,
+                                     const ffi::Array<Expr>& args);
   void BindTensors();
   void BindDevice(const Var& handle, int param_index, const std::string& buf_name,
                   const ffi::reflection::AccessPath& param_path);
@@ -185,7 +193,7 @@ class TVMFFIABIBuilder {
   // ── Binding submethods ─────────────────────────────────────────
 
   /*! \brief Type-check, load value, and bind one packed param. */
-  void DecodeParam(int param_index, bool tensor_view);
+  void DecodeParam(int param_index, bool tensor_view, bool dispatch_key);
 
   /*! \brief Load the i-th packed argument as the given type from the union value. */
   static Expr LoadTVMFFIAnyUnionValue(const Var& v_packed_args, int param_index, Type arg_type);
@@ -208,7 +216,7 @@ class TVMFFIABIBuilder {
    * \return The loaded argument value.
    */
   Expr DecodeParamOpaqueHandle(int param_index, const PrimExpr& type_index,
-                               bool tensor_view = false);
+                               bool require_tensor = false);
 
   /*!
    * \brief Type-check and load a boolean argument.
@@ -415,6 +423,8 @@ class TVMFFIABIBuilder {
   std::unordered_map<const VarObj*, Var> tensor_handles_;
   /*! \brief The packed args variable. */
   Var v_packed_args_{ffi::UnsafeInit{}};
+  // Required checks are lowered separately from user assertions.
+  bool required_checks_{true};
   /*! \brief The expected device type expression. */
   PrimExpr device_type_;
   /*! \brief The device id variable. */

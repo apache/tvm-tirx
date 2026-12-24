@@ -25,6 +25,7 @@
 
 #include <tvm/ffi/c_api.h>
 #include <tvm/ffi/cast.h>
+#include <tvm/ffi/extra/structural_mutate.h>
 #include <tvm/ffi/extra/structural_visit.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/expr_functor.h>
@@ -34,6 +35,8 @@
 #include <tvm/runtime/logging.h>
 #include <tvm/tirx/op/abi.h>
 #include <tvm/tirx/op/memory.h>
+
+#include <algorithm>
 
 #include "ir_utils.h"
 
@@ -441,6 +444,20 @@ void TVMFFIABIBuilder::RenderPendingAsserts() {
 
 TVMFFIABIBuilder::Result TVMFFIABIBuilder::Finalize() {
   RenderPendingAsserts();
+  if (required_checks_) {
+    // Only the binder's statements are mandatory. The user body is appended later.
+    auto require = [](const AssertStmt& check) -> ffi::UnchangedOr<ffi::Any> {
+      std::string message;
+      for (const auto& part : check->message_parts) message += part->value;
+      return ffi::Any(Require(check->condition, check->error_kind, StringImm(message)));
+    };
+    for (auto* stmts : {&init_nest_, &asserts_}) {
+      for (auto& stmt : *stmts) {
+        stmt = ffi::StructuralMap<ffi::WalkOrder::kPostOrder>(std::move(stmt), require)
+                   .as_or_throw<Stmt>();
+      }
+    }
+  }
   Result result;
   result.var_defs = std::move(var_defs_);
   result.init_nest = std::move(init_nest_);
@@ -472,10 +489,10 @@ Expr TVMFFIABIBuilder::LoadTVMFFIAnyUnionValue(const Var& v_packed_args, int par
 }
 
 Expr TVMFFIABIBuilder::DecodeParamOpaqueHandle(int param_index, const PrimExpr& type_index,
-                                               bool tensor_view) {
+                                               bool require_tensor) {
   auto is_tensor = type_index == ffi::TypeIndex::kTVMFFITensor;
   auto is_dltensor = type_index == ffi::TypeIndex::kTVMFFIDLTensorPtr;
-  if (tensor_view) {
+  if (require_tensor) {
     EmitTypeIndexCheck(param_index, is_dltensor || is_tensor, "Tensor");
   } else {
     std::string expected = params_[param_index]->ty.as<TensorTypeObj>() ? "Tensor" : "pointer";
@@ -486,7 +503,7 @@ Expr TVMFFIABIBuilder::DecodeParamOpaqueHandle(int param_index, const PrimExpr& 
                        expected);
   }
   Expr arg_value = LoadTVMFFIAnyUnionValue(v_packed_args_, param_index, PtrType::VoidPtrType());
-  if (tensor_view) {
+  if (require_tensor) {
     // Validate the object before adding the offset to its embedded descriptor.
     EmitTypeIndexCheck(param_index,
                        !Call(PrimType::Bool(), isnullptr_op(), {arg_value}).as_or_throw<PrimExpr>(),
@@ -538,7 +555,7 @@ PrimExpr TVMFFIABIBuilder::DecodeParamFloat(int param_index, const PrimExpr& typ
 // DecodeParam (primary public method)
 // ============================================================
 
-void TVMFFIABIBuilder::DecodeParam(int param_index, bool tensor_view) {
+void TVMFFIABIBuilder::DecodeParam(int param_index, bool tensor_view, bool dispatch_key) {
   Var param = params_[param_index];
 
   // Extract type_index from packed_args
@@ -601,7 +618,8 @@ void TVMFFIABIBuilder::DecodeParam(int param_index, bool tensor_view) {
 
   if (param->ty.as<TensorTypeObj>()) {
     Var handle(param->name + ".handle", PtrType::VoidPtrType());
-    Expr handle_value = DecodeParamOpaqueHandle(param_index, type_index.as_or_throw<PrimExpr>());
+    Expr handle_value =
+        DecodeParamOpaqueHandle(param_index, type_index.as_or_throw<PrimExpr>(), required_checks_);
     BindPointer(handle, handle_value, param_path, true);
     tensor_handles_.emplace(param.get(), handle);
     return;
@@ -627,6 +645,12 @@ void TVMFFIABIBuilder::DecodeParam(int param_index, bool tensor_view) {
     arg_value = DecodeParamFloat(param_index, type_index.as_or_throw<PrimExpr>(), dtype);
   }
 
+  if (dispatch_key && dtype.bits() < 64) {
+    auto raw = LoadTVMFFIAnyUnionValue(v_packed_args_, param_index, PrimType::Int(64));
+    EmitAssert(cast(arg_value, raw.ty()) == raw, "ValueError",
+               "Dispatch key out of range: ", param->name);
+  }
+
   // Bind scalar param to loaded value (defines vars before tensor binds reference them)
   BindScalar(param.as_or_throw<PrimExpr>(), arg_value, param_path, true);
 }
@@ -635,17 +659,31 @@ void TVMFFIABIBuilder::DecodeParam(int param_index, bool tensor_view) {
 // DecodeAllParams (primary public method)
 // ============================================================
 
-void TVMFFIABIBuilder::DecodeAllParams(const ffi::Array<int64_t>& tensor_views) {
-  std::vector<bool> views(tensor_views.empty() ? 0 : params_.size());
-  for (int64_t index : tensor_views) {
-    TVM_FFI_CHECK(index >= 0 && static_cast<size_t>(index) < params_.size(), ValueError)
-        << "Invalid TensorView position " << index;
-    views[index] = true;
-  }
+void TVMFFIABIBuilder::DecodeAllParams(const ffi::Array<int64_t>& tensor_views,
+                                       const ffi::Array<int64_t>& dispatch_keys) {
+  required_checks_ = !tensor_views.empty() || !dispatch_keys.empty();
+  auto positions = [&](const ffi::Array<int64_t>& indices) {
+    std::vector<bool> flags(indices.empty() ? 0 : params_.size());
+    for (int64_t i : indices) {
+      TVM_FFI_CHECK(i >= 0 && static_cast<size_t>(i) < params_.size(), ValueError)
+          << "Invalid parameter position " << i;
+      flags[i] = true;
+    }
+    return flags;
+  };
+  auto views = positions(tensor_views);
+  auto keys = positions(dispatch_keys);
   for (size_t i = 0; i < params_.size(); ++i) {
-    DecodeParam(i, !views.empty() && views[i]);
+    DecodeParam(i, !views.empty() && views[i], !keys.empty() && keys[i]);
   }
   BindTensors();
+}
+
+// Multiplying int32 extents can wrap to zero for a nonempty tensor.
+static PrimExpr IsEmptyTensor(const TensorVar& tensor) {
+  PrimExpr empty = IntImm::Bool(false);
+  for (const auto& extent : tensor.shape()) empty = empty || extent == 0;
+  return empty;
 }
 
 void TVMFFIABIBuilder::BindTensors() {
@@ -664,8 +702,6 @@ void TVMFFIABIBuilder::BindTensors() {
           DecodeParamDLTensor(tensor.value(), handle, func_name_ + "." + param->name, param_path);
       decl_tensors_.push_back(Bind(tensor.value(), Call(tensor.value().ty(), tirx::decl_tensor_op(),
                                                         {data}, {}, {tensor.value().ty()})));
-      PrimExpr size = IntImm(tensor.value().ty()->DefaultIndexType(), 1);
-      for (const auto& extent : tensor.value().shape()) size *= extent;
       Stmt alignment =
           Evaluate(Call(PrimType::Void(), tirx::assume_aligned_op(),
                         {tensor.value(), IntImm::Int32(tensor.value().ty()->data_alignment)}));
@@ -676,7 +712,8 @@ void TVMFFIABIBuilder::BindTensors() {
                                 device_type == IntImm::Int32(kDLCUDAManaged) ||
                                 device_type == IntImm::Int32(kDLROCM) ||
                                 device_type == IntImm::Int32(kDLROCMHost);
-      PrimExpr aligned_storage = analyzer_->Simplify(size != 0 && direct_address);
+      PrimExpr aligned_storage =
+          analyzer_->Simplify(!IsEmptyTensor(tensor.value()) && direct_address);
       if (IsOne(aligned_storage)) {
         decl_tensors_.push_back(alignment);
       } else if (!IsZero(aligned_storage)) {
@@ -727,14 +764,14 @@ PrimExpr TVMFFIABIBuilder::LoadInt64ArrayElem(const Var& ptr, int index) {
 void TVMFFIABIBuilder::BindCompactStrides(const TensorVar& tensor, const Var& strides_ptr,
                                           const PrimExpr& v_strides_is_null,
                                           const ffi::reflection::AccessPath& param_path) {
-  PrimType stype = tensor.ty()->DefaultIndexType();
+  PrimType stype = DefaultIndexType();
   PrimExpr expect_stride = IntImm(stype, 1);
   ffi::Array<PrimExpr> conds;
   for (size_t i = tensor.shape().size(); i != 0; --i) {
     size_t k = i - 1;
-    PrimExpr svalue = cast(LoadInt64ArrayElem(strides_ptr, static_cast<int>(k)), stype);
+    PrimExpr svalue = LoadInt64ArrayElem(strides_ptr, static_cast<int>(k));
     conds.push_back(tensor.shape()[k] == 1 || expect_stride == svalue);
-    expect_stride = expect_stride * tensor.shape()[k];
+    expect_stride = expect_stride * cast(tensor.shape()[k], stype);
   }
   if (conds.size() != 0) {
     int param_index = GetParamIndex(param_path);
@@ -754,18 +791,19 @@ void TVMFFIABIBuilder::BindCompactStrides(const TensorVar& tensor, const Var& st
 void TVMFFIABIBuilder::BindRegularStrides(const TensorVar& tensor, const Var& strides_ptr,
                                           const Var& shape_ptr, const PrimExpr& v_strides_is_null,
                                           const ffi::reflection::AccessPath& param_path) {
-  PrimExpr stride_from_shape = 1;
+  PrimExpr stride_from_shape = IntImm::Int64(1);
   auto strides = MatchShapeStridePattern(tensor.ty()).value().get<1>();
   for (int k = static_cast<int>(strides.size() - 1); k >= 0; k--) {
     PrimType stride_type = strides[k].ty();
-    PrimExpr explicit_stride = cast(LoadInt64ArrayElem(strides_ptr, k), stride_type);
-    ffi::reflection::AccessPath strides_k_path =
-        param_path->Attr(ffi::String("strides"))->ArrayItem(k);
-    BindScalar(
-        strides[k],
-        tvm::if_then_else(v_strides_is_null, cast(stride_from_shape, stride_type), explicit_stride),
-        strides_k_path, true);
-    stride_from_shape *= cast(LoadInt64ArrayElem(shape_ptr, k), tensor.shape()[k].ty());
+    PrimExpr stride =
+        tvm::if_then_else(v_strides_is_null, stride_from_shape, LoadInt64ArrayElem(strides_ptr, k));
+    PrimExpr value = cast(stride, stride_type);
+    if (stride_type.bits() < 64) {
+      EmitAssert(cast(value, stride.ty()) == stride, "ValueError", "Invalid stride in ",
+                 tensor->name);
+    }
+    BindScalar(strides[k], value, param_path->Attr(ffi::String("strides"))->ArrayItem(k), true);
+    stride_from_shape *= LoadInt64ArrayElem(shape_ptr, k);
   }
 }
 
@@ -787,7 +825,7 @@ Expr TVMFFIABIBuilder::DecodeParamDLTensor(const TensorVar& tensor, const Var& h
   int param_index = GetParamIndex(base_path);
 
   // ── Section: Null pointer check ──────────────────────────────
-  if (v_packed_args_.defined()) {
+  if (v_packed_args_.defined() && !required_checks_) {
     EmitTypeIndexCheck(
         param_index,
         !Call(PrimType::Bool(), tirx::isnullptr_op(), {handle}).as_or_throw<PrimExpr>(), "Tensor");
@@ -829,6 +867,10 @@ Expr TVMFFIABIBuilder::DecodeParamDLTensor(const TensorVar& tensor, const Var& h
 
   // ── Section: shape ───────────────────────────────────────────
   Var shape_ptr = DLTensorGetFieldPtr(handle, tirx::kDLTensorShape, arg_name + "_shape");
+  if (v_packed_args_.defined() && required_checks_ && !tensor.shape().empty()) {
+    EmitAssert(!Call(PrimType::Bool(), isnullptr_op(), {shape_ptr}).as_or_throw<PrimExpr>(),
+               "ValueError", "Missing tensor shape in ", buf_name);
+  }
   for (size_t k = 0; k < tensor.shape().size(); ++k) {
     if (tensor.dtype() == PrimType::Int(4) || tensor.dtype() == PrimType::UInt(4) ||
         tensor.dtype() == PrimType::Int(1)) {
@@ -838,7 +880,7 @@ Expr TVMFFIABIBuilder::DecodeParamDLTensor(const TensorVar& tensor, const Var& h
     PrimExpr shape = tensor.shape()[k];
     PrimExpr extent = LoadInt64ArrayElem(shape_ptr, static_cast<int>(k));
     PrimExpr value = cast(extent, shape.ty());
-    if (!v_packed_args_.defined()) {
+    if (required_checks_) {
       EmitAssert(extent >= 0 && cast(value, extent.ty()) == extent, "ValueError",
                  "Invalid extent in ", buf_name, ".shape");
     }
@@ -876,8 +918,12 @@ Expr TVMFFIABIBuilder::DecodeParamDLTensor(const TensorVar& tensor, const Var& h
     EmitAssert(truncmod(byte_offset, MakeConst(PrimType::UInt(64), data_bytes)) ==
                    MakeConst(PrimType::UInt(64), 0),
                "ValueError", "Tensor byte offset must be divisible by its element size");
-    PrimExpr runtime_origin =
-        cast(byte_offset / MakeConst(PrimType::UInt(64), data_bytes), elem_offset.ty());
+    PrimExpr origin = byte_offset / MakeConst(PrimType::UInt(64), data_bytes);
+    PrimExpr runtime_origin = cast(origin, elem_offset.ty());
+    if (elem_offset.ty().bits() < 64) {
+      EmitAssert(runtime_origin >= 0 && cast(runtime_origin, origin.ty()) == origin, "ValueError",
+                 "Invalid element offset in ", buf_name);
+    }
     if (elem_offset.as<VarObj>()) {
       BindScalar(elem_offset, runtime_origin, byte_offset_path, true);
     } else {
@@ -899,16 +945,8 @@ Expr TVMFFIABIBuilder::DecodeParamDLTensor(const TensorVar& tensor, const Var& h
     {
       Expr vptr = typed_data;
 
-      auto alloc_size = [&]() -> PrimExpr {
-        PrimExpr product = IntImm(tensor.ty()->DefaultIndexType(), 1);
-        for (const auto& dim : tensor.shape()) {
-          product *= dim;
-        }
-        return product;
-      }();
-      // Data pointer null and alignment checks go to asserts_ because alloc_size
-      // references tensor->shape which may contain forward-referenced symbolic vars.
-      PrimExpr empty_alloc = cast(alloc_size == 0, PrimType::Bool());
+      // Shape variables can be defined by a later parameter.
+      PrimExpr empty_alloc = IsEmptyTensor(tensor);
       PrimExpr data_non_null =
           !Call(PrimType::Bool(), tirx::isnullptr_op(), {vptr}).as_or_throw<PrimExpr>();
       asserts_.emplace_back(AssertStmt(
@@ -979,20 +1017,23 @@ void TVMFFIABIBuilder::BindDevice(const Var& handle, int param_index, const std:
              device_id_path, true);
 }
 
-SeqStmt TVMFFIABIBuilder::BindSpecialization(Function func, const ffi::Array<Expr>& args) {
+static Function FreshBody(Function func, size_t nargs) {
   TVM_FFI_CHECK(IsVoidType(func->ret_type), TypeError) << "Dispatch requires a void specialization";
-  TVM_FFI_CHECK_EQ(func->params.size(), args.size(), TypeError)
+  TVM_FFI_CHECK_EQ(func->params.size(), nargs, TypeError)
       << "Wrong number of arguments to specialization";
   ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(func->body, [](const ReturnObj*) {
     TVM_FFI_THROW(ValueError) << "A dispatched body cannot return from the enclosing function";
     return ffi::WalkResult::Advance();
   });
   // A cached specialization can occur more than once, including in sibling branches.
-  func = RenewDef(std::move(func));
-  auto name = func->GetAttr(tvm::attr::kGlobalSymbol).value_or("specialization");
-  TVMFFIABIBuilder binder(name, func->params, PrimVar("device_type"), PrimVar("device_id"));
+  return RenewDef(std::move(func));
+}
+
+ffi::Array<Stmt> TVMFFIABIBuilder::BindInputs(ffi::String name, const ffi::Array<Var>& params,
+                                              const ffi::Array<Expr>& args) {
+  TVMFFIABIBuilder binder(name, params, PrimVar("device_type"), PrimVar("device_id"));
   for (size_t i = 0; i < args.size(); ++i) {
-    Var param = func->params[i];
+    Var param = params[i];
     if (auto tensor = param.as<TensorVar>()) {
       TVM_FFI_CHECK(args[i]->ty.as<PtrTypeObj>(), TypeError) << "Expected a TensorView";
       auto dtype = tensor.value().dtype();
@@ -1023,12 +1064,104 @@ SeqStmt TVMFFIABIBuilder::BindSpecialization(Function func, const ffi::Array<Exp
   ffi::Array<Stmt> body(result.init_nest);
   for (auto stmt : result.asserts) body.push_back(stmt);
   for (auto stmt : result.decl_tensors) body.push_back(stmt);
-  for (auto stmt : func->body->seq) body.push_back(stmt);
-  return SeqStmt(body);
+  return body;
+}
+
+SeqStmt TVMFFIABIBuilder::BindSpecialization(Function func, const ffi::Array<Expr>& args) {
+  func = FreshBody(std::move(func), args.size());
+  auto name = func->GetAttr(tvm::attr::kGlobalSymbol).value_or("specialization");
+  auto body = BindInputs(name, func->params, args);
+  body.push_back(func->body);
+  return SeqStmt(std::move(body));
+}
+
+ffi::Optional<ffi::Tuple<SeqStmt, ffi::Array<PrimExpr>, ffi::Array<SeqStmt>>>
+TVMFFIABIBuilder::TryBindGroup(const ffi::Array<Function>& functions, const ffi::Array<Expr>& args,
+                               const ffi::Array<ffi::Array<int64_t>>& columns) {
+  // A varying extent can share a binding only if its values match a selector
+  // across *every* row. Correlated but unequal dimensions need per-case checks.
+  if (functions.size() < 2 || columns.empty()) return std::nullopt;
+  for (const auto& func : functions) {
+    if (func->params.size() != args.size()) return std::nullopt;
+  }
+  std::vector<ffi::Optional<PrimVar>> keys(columns.size());
+  ffi::Array<Var> params;
+  for (size_t i = 0; i < args.size(); ++i) {
+    auto param = functions[0]->params[i];
+    auto first = param.as<TensorVar>();
+    if (!first) {
+      for (const auto& f : functions) {
+        if (!ffi::StructuralEqual()(param->ty, f->params[i]->ty)) return std::nullopt;
+      }
+      params.push_back(Var(param->name, param->ty));
+      continue;
+    }
+    auto type = first.value().ty();
+    auto shape = type->shape;
+    for (const auto& f : functions) {
+      const auto* t = f->params[i]->ty.as<TensorTypeObj>();
+      if (!t || t->layout || t->scope != type->scope || t->dtype != type->dtype ||
+          t->data_alignment != type->data_alignment || t->shape.size() != shape.size()) {
+        return std::nullopt;
+      }
+    }
+    for (size_t axis = 0; axis < shape.size(); ++axis) {
+      std::vector<int64_t> values;
+      for (const auto& f : functions) {
+        auto dim = f->params[i].as_or_throw<TensorVar>().shape()[axis];
+        const auto* imm = dim.as<IntImmObj>();
+        if (!imm || dim.ty() != shape[axis].ty() || !imm->value.as<int64_t>()) return std::nullopt;
+        values.push_back(*imm->value.as<int64_t>());
+      }
+      if (std::all_of(values.begin(), values.end(), [&](int64_t v) { return v == values[0]; }))
+        continue;
+      size_t k = 0;
+      while (k < columns.size() &&
+             !std::equal(values.begin(), values.end(), columns[k].begin(), columns[k].end()))
+        ++k;
+      if (k == columns.size()) return std::nullopt;
+      if (!keys[k]) keys[k] = PrimVar("extent", shape[axis].ty());
+      if (keys[k].value().ty() != shape[axis].ty()) return std::nullopt;
+      shape.Set(axis, keys[k].value());
+    }
+    params.push_back(
+        TensorVar(param->name, TensorType(shape, type->dtype, type->scope, type->data_alignment)));
+  }
+  ffi::Array<PrimExpr> selectors;
+  for (const auto& key : keys) {
+    if (!key) return std::nullopt;
+    selectors.push_back(*key);
+  }
+  auto name = functions[0]->GetAttr(tvm::attr::kGlobalSymbol).value_or("specialization");
+  auto prefix = BindInputs(name, params, args);
+  ffi::Array<SeqStmt> leaves;
+  for (const auto& f : functions) {
+    auto fresh = FreshBody(f, args.size());
+    ffi::Array<Stmt> leaf;
+    // Preserve each concrete shape and its constexpr body. The shared binder
+    // already proved the storage contract and the selector fixes the extents.
+    for (size_t i = 0; i < params.size(); ++i) {
+      Var formal = fresh->params[i];
+      if (auto tensor = params[i].as<TensorVar>()) {
+        leaf.push_back(
+            Bind(formal, Call(formal->ty, decl_tensor_op(), {tensor->data()}, {}, {formal->ty})));
+      } else {
+        leaf.push_back(Bind(formal, params[i]));
+      }
+    }
+    leaf.push_back(fresh->body);
+    leaves.push_back(SeqStmt(leaf));
+  }
+  return ffi::Tuple(SeqStmt(prefix), selectors, leaves);
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
-  ffi::reflection::GlobalDef().def("tirx.BindSpecialization", TVMFFIABIBuilder::BindSpecialization);
+  ffi::reflection::GlobalDef()
+      .def("tirx.BindSpecialization", TVMFFIABIBuilder::BindSpecialization)
+      .def("tirx.TryBindGroup", TVMFFIABIBuilder::TryBindGroup)
+      .def("tirx.Require", [](PrimExpr cond, ffi::String kind, ffi::String message) {
+        return Require(cond, StringImm(kind), StringImm(message));
+      });
 }
 
 }  // namespace tirx

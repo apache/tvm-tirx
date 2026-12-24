@@ -134,6 +134,17 @@ The signatures must differ in observable tensor dtypes or constant dimensions.
 For example, two tile sizes with identical signatures are ambiguous. Supply
 a policy using local dispatch in that case.
 
+For a large set of choices, keep dimensions symbolic when the code does
+not depend on their exact values. Each combination of constexpr arguments
+still builds a body. Within one ``.dispatch`` call the frontend can reuse the
+parsed template across combinations.
+
+In the example above the host checks the common tensor requirements once
+per selected dtype, including that the lengths of ``x`` and ``y`` agree. Each
+kernel still sees a constant length. This sharing applies to compact,
+fixed-shape signatures when all varying dimensions match selection keys.
+Symbolic dimensions and explicit layouts use per-case binding.
+
 Local Dispatch
 ~~~~~~~~~~~~~~
 
@@ -167,6 +178,10 @@ ranges or a generic fallback. Duplicate cases are rejected during construction.
 explicit ``strides``. The typed template provides the element access contract.
 A call supplies runtime arguments positionally and constexpr values by keyword.
 The host checks the signature and binds the existing storage without copying it.
+Descriptor and selection checks remain active with ``tirx.disable_assert``.
+Accessing a missing axis or an absent explicit stride raises a ``ValueError``
+when the access is evaluated. Use ``T.if_then_else`` or a statement-level
+``if`` to guard an access that depends on the rank.
 The initial implementation inlines void templates with byte-addressable tensor
 elements and scalar or pointer arguments. Function-level attributes requiring
 a separate call boundary are unsupported.

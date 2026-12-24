@@ -151,6 +151,10 @@ namespace attr {
 inline constexpr ffi::reflection::AttrKey<ffi::Array<int64_t>> kTensorViewParams{
     "tirx.tensor_view_params"};
 
+/*! \brief Integer entry parameters used directly as finite selection keys. */
+inline constexpr ffi::reflection::AttrKey<ffi::Array<int64_t>> kDispatchKeyParams{
+    "tirx.dispatch_key_params"};
+
 /*!
  * \brief Ordered launch-parameter tags for a device kernel.
  *

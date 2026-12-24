@@ -26,13 +26,10 @@ from tvm_tirx.script.ir_builder.base import IRBuilder
 from tvm_tirx.tirx import _ffi_api
 
 from . import ir_builder as T
+from .ir_builder import _ffi_api as _builder
 from .ir_builder.ir import _normalize_prim_type
 
-# TVMStructFieldKind in include/tvm/tirx/op/abi.h. These are ABI field
-# identifiers, independent of the platform's C struct offsets.
-_SHAPE, _STRIDES, _NDIM = 2, 3, 4
-_TYPE_CODE, _TYPE_BITS, _TYPE_LANES = 5, 6, 7
-_INT64_ELEMENT = 17
+_FIELDS = _ffi_api.TensorMetadataFields()
 
 
 class _Dimensions:
@@ -43,24 +40,9 @@ class _Dimensions:
     def __getitem__(self, axis):
         if type(axis) is not int or not -(2**31 - 1) <= axis < 2**31 - 1:
             raise TypeError("TensorView requires a constant integer axis")
-        rank = T.bind_(self.view.ndim, name="rank")
-        T.assert_(
-            rank >= (axis + 1 if axis >= 0 else -axis),
-            ("ValueError", ["TensorView axis out of bounds"]),
-        )
-        index = rank + axis if axis < 0 else axis
-        ptr = T.bind_(
-            tirx.abi_field_get(
-                self.view._handle,
-                0,
-                _STRIDES if self.strides else _SHAPE,
-                ty=ir.PtrType(ir.PrimType("int64")),
-            ),
-            name="metadata",
-        )
-        if self.strides:
-            T.assert_(T.not_(tirx.isnullptr(ptr)), ("ValueError", ["Missing explicit strides"]))
-        return tirx.abi_field_get(ptr, index, _INT64_ELEMENT, ty="int64")
+        _builder.HostSelection([])
+        field = _FIELDS["strides" if self.strides else "shape"]
+        return tirx.abi_field_get(self.view._handle, axis, field, ty="int64")
 
 
 class _DType:
@@ -73,9 +55,9 @@ class _DType:
             return T.int64(tirx.abi_field_get(self.handle, 0, kind, ty=ty))
 
         return (
-            field(_TYPE_CODE, "uint8") * (1 << 24)
-            + field(_TYPE_BITS, "uint8") * (1 << 16)
-            + field(_TYPE_LANES, "uint16")
+            field(_FIELDS["code"], "uint8") * (1 << 24)
+            + field(_FIELDS["bits"], "uint8") * (1 << 16)
+            + field(_FIELDS["lanes"], "uint16")
         )
 
 
@@ -103,7 +85,8 @@ class TensorView:
     @property
     def ndim(self):
         """Runtime rank."""
-        return tirx.abi_field_get(self._handle, 0, _NDIM, ty="int32")
+        _builder.HostSelection([])
+        return tirx.abi_field_get(self._handle, 0, _FIELDS["ndim"], ty="int32")
 
     @property
     def shape(self):
@@ -155,6 +138,7 @@ def dispatch(selector, cases: Iterable) -> Callable:
         raise ValueError("Dispatch requires at least one case")
 
     def expand(body):
+        _builder.HostSelection([s for s in selectors if not isinstance(s, _DType)])
         keys = [T.bind_(s.key() if isinstance(s, _DType) else s, name="key") for s in selectors]
         _emit_choices(keys, sorted(rows.items()), body)
 
@@ -179,15 +163,11 @@ def _emit_choices(keys, rows, body):
         if hi - lo == 1:
             value, group = groups[lo]
             # A miss must never select the final candidate, even with disable_assert.
-            with T.if_(T.ne_(key, key.ty(value))), T.then_():
-                T.call_extern(
-                    "TVMFFIErrorSetRaisedFromCStr",
-                    "ValueError",
-                    "Unsupported dispatch key",
-                    ty="void",
-                    attrs={"c_header": "tvm/ffi/c_api.h"},
+            T.emit_(
+                _ffi_api.Require(
+                    T.eq_(key, key.ty(value)), "ValueError", "Unsupported dispatch key"
                 )
-                T.throw_last_error()
+            )
             emit_group(group)
             return
         mid = (lo + hi) // 2
@@ -212,9 +192,6 @@ def emit_specialization(func, args):
     """Freshen a template and bind its inputs in the selected branch."""
     if not IRBuilder.is_in_scope():
         raise TypeError("Call a JIT template inside a host function or use .specialize()")
-    unsupported = set(func.attrs.keys()) - {"global_symbol"}
-    if unsupported:
-        raise ValueError(f"Cannot inline specialization with attributes {sorted(unsupported)}")
     if len(args) != len(func.params):
         raise TypeError("Wrong number of runtime arguments to specialization")
     values = []
@@ -227,7 +204,37 @@ def emit_specialization(func, args):
             if isinstance(param.ty, ir.PrimType) and isinstance(arg, (int, float)):
                 arg = param.ty(arg)
             values.append(arg)
+    _check_attributes(func, values)
     T.emit_(_ffi_api.BindSpecialization(func, values))
+
+
+def _check_attributes(func, values):
+    unsupported = set(func.attrs.keys()) - {"global_symbol", "tirx.dispatch_key_params"}
+    if unsupported:
+        raise ValueError(f"Cannot inline specialization with attributes {sorted(unsupported)}")
+    # Remap a nested local selector to the enclosing entry's actual parameter.
+    keys = func.attrs.get("tirx.dispatch_key_params", ())
+    _builder.HostSelection([values[i] for i in keys])
+
+
+def _emit_group(args, axes, variants):
+    """Share only common constraints proven by the binder for this dtype group."""
+    if not axes:
+        emit_specialization(variants[()], args)
+        return
+    if len(variants) > 1:
+        values = [a._handle if isinstance(a, TensorView) else a for a in args]
+        for func in variants.values():
+            _check_attributes(func, values)
+        bound = _ffi_api.TryBindGroup(list(variants.values()), values, list(zip(*variants)))
+        if bound is not None:
+            prefix, selectors, bodies = bound
+            T.emit_(prefix)
+            leaves = dict(zip(variants, bodies))
+            dispatch(tuple(selectors), variants)(lambda *row: T.emit_(leaves[row]))
+            return
+    selectors = tuple(args[i].shape[axis] for i, axis in axes)
+    dispatch(selectors, variants)(lambda *row: emit_specialization(variants[row], args))
 
 
 def _signature_keys(params):
@@ -252,10 +259,14 @@ def build_dispatch(template, choices):
         isinstance(v, str) or not isinstance(v, Iterable) for v in choices.values()
     ):
         raise ValueError("Supply a sequence of values per specialization parameter")
-    variants = [
-        template.specialize(**dict(zip(choices, row)))
-        for row in itertools.product(*choices.values())
-    ]
+    builders = {}
+    try:
+        variants = [
+            template._specialize(dict(zip(choices, row)), builders)
+            for row in itertools.product(*choices.values())
+        ]
+    finally:
+        builders.clear()
     if not variants:
         raise ValueError("Dispatch requires at least one case")
     signatures = [f.params for f in variants]
@@ -263,7 +274,9 @@ def build_dispatch(template, choices):
         raise ValueError("Varying signatures require explicit T.dispatch")
     rows = [()] * len(variants)
     fields = []
-    for index, axis, column in _signature_keys(signatures):
+    for index, axis, column in sorted(
+        _signature_keys(signatures), key=lambda item: item[1] is not None
+    ):
         candidates = [(*row, value) for row, value in zip(rows, column)]
         if len(set(candidates)) > len(set(rows)):
             fields.append((index, axis))
@@ -276,11 +289,15 @@ def build_dispatch(template, choices):
         for param in signatures[0]:
             T.arg_(param.name, TensorView if tirx.is_tensor_var(param) else param.ty)
         args = frame.params
-        selectors = tuple(args[i].dtype if dim is None else args[i].shape[dim] for i, dim in fields)
-        if selectors:
-            dispatch(selectors, rows)(lambda *row: emit_specialization(implementations[row], args))
+        dtypes = tuple(args[i].dtype for i, axis in fields if axis is None)
+        groups = {}
+        for row, func in implementations.items():
+            groups.setdefault(row[: len(dtypes)], {})[row[len(dtypes) :]] = func
+        axes = fields[len(dtypes) :]
+        if dtypes:
+            dispatch(dtypes, groups)(lambda *row: _emit_group(args, axes, groups[row]))
         else:
-            emit_specialization(variants[0], args)
+            _emit_group(args, axes, groups[()])
     result = builder.get()
     T.check_well_formed_(result)
     return result
