@@ -321,16 +321,12 @@ inline IntervalSet Combine<prim::FloorMod>(AnalyzerObj* analyzer, IntervalSet a,
       TVM_FFI_THROW(InternalError) << "Modular by zero in CombineInterval Mod";
     }
     if (analyzer->CanProveGreaterEqual(divisor, 0)) {
-      if (divisor.as<IntImmObj>()) {
-        // a mod b = a - (a / b) * b if a_max / b == a_min / b
-        auto qmax = a->HasUpperBound() ? floordiv(a->max_value, divisor) : prim::pos_inf();
-        auto qmin = a->HasLowerBound() ? floordiv(a->min_value, divisor) : prim::neg_inf();
-        // We can compare +/- inf against each other, but cannot use
-        // operator== between the symbolic limits and an integer.
-        bool qmin_is_symbolic_limit = prim::is_pos_inf(qmin) || prim::is_neg_inf(qmin);
-        bool qmax_is_symbolic_limit = prim::is_pos_inf(qmax) || prim::is_neg_inf(qmax);
-        bool compatible_dtypes = qmin_is_symbolic_limit == qmax_is_symbolic_limit;
-        if (compatible_dtypes && analyzer->CanProve(qmax == qmin)) {
+      // a mod b = a - (a / b) * b if a_max / b == a_min / b
+      // An unbounded side has no quotient, so there is nothing to compare.
+      if (divisor.as<IntImmObj>() && a->HasLowerBound() && a->HasUpperBound()) {
+        auto qmax = floordiv(a->max_value, divisor);
+        auto qmin = floordiv(a->min_value, divisor);
+        if (analyzer->CanProve(qmax == qmin)) {
           auto tmax = a->max_value - divisor * qmin;
           auto tmin = a->min_value - divisor * qmin;
           return IntervalSet(tmin, tmax);

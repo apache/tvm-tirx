@@ -137,6 +137,21 @@ def test_mod():
     )
 
 
+def test_mod_of_unbounded_value():
+    """Infinite bounds are not compared, so facts that contradict each other cannot equate them."""
+    analyzer = tvm_tirx.sym.Analyzer()
+    x, y = tvm_tirx.tirx.Var("x", "int32"), tvm_tirx.tirx.Var("y", "int32")
+    context = tvm_tirx.sym.ConstraintContext()
+    context.append(tvm_tirx.sym.PredicateConstraint(x > 5))
+    context.append(tvm_tirx.sym.PredicateConstraint(x < 3))
+    analyzer.sync_constraint_context(context)
+    neg_inf, pos_inf = tvm_tirx.sym.int_set.neg_inf(), tvm_tirx.sym.int_set.pos_inf()
+    dmap = {y: tvm_tirx.sym.IntervalSet(neg_inf, pos_inf)}
+    res = analyzer.int_set(tvm_tirx.tirx.floormod(y, 4), dmap)
+    tvm_tirx.ir.assert_structural_equal(res.min_value, tvm_tirx.tirx.const(0, "int32"))
+    tvm_tirx.ir.assert_structural_equal(res.max_value, tvm_tirx.tirx.const(3, "int32"))
+
+
 def test_max_min():
     ck = IntSetChecker()
     x, y = tvm_tirx.tirx.Var("x", "int32"), tvm_tirx.tirx.Var("y", "int32")
