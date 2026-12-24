@@ -298,6 +298,22 @@ class JITFunction:
         self.optional_names: frozenset[str] = frozenset(optional_names)
         self._cache: dict[tuple[tuple[str, type, Any], ...], Function] = {}
 
+    def dispatch(self, **choices: Any) -> Function:
+        """Build one checked host entry for a product of constexpr choices.
+
+        Specialized signatures must be distinguishable by tensor dtypes or
+        fixed dimensions. Use scoped T.dispatch for explicit policies.
+        """
+        from .dispatch import build_dispatch
+
+        return build_dispatch(self, choices)
+
+    def __call__(self, *args: Any, **const_args: Any) -> None:
+        """Emit a typed specialization in the current host builder."""
+        from .dispatch import emit_specialization
+
+        emit_specialization(self.specialize(**const_args), args)
+
     def specialize(self, **const_args: Any) -> Function:
         """Build a Function by binding constexprs and absent optional params.
 

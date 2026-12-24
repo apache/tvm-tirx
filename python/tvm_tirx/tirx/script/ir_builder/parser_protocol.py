@@ -128,6 +128,10 @@ def function_(
 
 def arg_(name: str, annotation: Any, *, loc: _Loc = None) -> _ir.Var:
     """Implements :func:`tvm_tirx.script.ir_builder.parser_protocol.arg_`."""
+    from ..dispatch import TensorView
+
+    if annotation is TensorView:
+        return _base.at_(loc, _ffi_api.TensorViewArg(name))
     if getattr(annotation, "__tvm_optional_annotation__", None) is not None:
         raise TypeError("T.Optional is only supported by @T.jit")
     if callable(annotation) and not isinstance(annotation, _ir.Expr | _ir.Type):

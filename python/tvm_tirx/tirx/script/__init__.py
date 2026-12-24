@@ -36,12 +36,17 @@ def _initialize() -> None:
         from tvm_tirx.tirx.layout import Axis
 
         from . import ir_builder as builder
+        from .dispatch import TensorView, dispatch
         from .jit import make_jit
+
+        protocol_registry.WITH_BODY_BUILDER.add("tirx.dispatch")
 
         globals().update(
             (name, value) for name, value in vars(builder).items() if not name.startswith("_")
         )
         globals().update(
+            dispatch=dispatch,
+            TensorView=TensorView,
             ir_module=entry.ir_module,
             pyfunc=entry.pyfunc,
             function=entry.make_decorator(builder, namespace_path="tirx.function"),
