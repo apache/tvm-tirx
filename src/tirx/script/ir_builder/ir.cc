@@ -26,6 +26,7 @@
 #include <tvm/ir/prim/expr.h>
 #include <tvm/ir/prim/op.h>
 #include <tvm/runtime/logging.h>
+#include <tvm/tirx/function.h>
 #include <tvm/tirx/layout.h>
 #include <tvm/tirx/script/ir_builder/ir.h>
 #include <tvm/tirx/stmt.h>
@@ -247,6 +248,17 @@ TVM_FFI_STATIC_INIT_BLOCK() {
              TVM_FFI_THROW(InternalError)
                  << "ValueError: Unexpected type for TIR Arg: " << obj->GetTypeKey();
              throw;
+           })
+      .def("script.ir_builder.tirx.TensorViewArg",
+           [](ffi::String name) {
+             FunctionFrame frame = FindFunctionFrame("T.TensorView");
+             TVM_FFI_CHECK(!frame->is_private, ValueError) << "TensorView requires a packed entry";
+             auto key = tvm::tirx::attr::kTensorViewParams.name;
+             auto indices =
+                 frame->attrs.Get(key).value_or(ffi::Array<int64_t>()).cast<ffi::Array<int64_t>>();
+             indices.push_back(static_cast<int64_t>(frame->args.size()));
+             frame->attrs.Set(key, indices);
+             return Arg(name, Var(name, PtrType::VoidPtrType()));
            })
       .def("script.ir_builder.tirx.FuncName", FuncName)
       .def("script.ir_builder.tirx.FuncAttrs", FuncAttrs)

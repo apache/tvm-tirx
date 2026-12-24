@@ -186,6 +186,7 @@ Function MakePackedAPI(Function func) {
   if (!opt_target_host) return func;
   Target target_host = opt_target_host.value();
 
+  auto tensor_views = func->GetAttr(attr::kTensorViewParams);
   auto* func_ptr = func.CopyOnWrite();
 
   // Data field definitions
@@ -201,7 +202,7 @@ Function MakePackedAPI(Function func) {
   // Create TVMFFIABIBuilder and decode all packed args
   TVMFFIABIBuilder binder(name_hint, func_ptr->params, v_packed_args, v_num_packed_args,
                           device_type, device_id.as_or_throw<PrimExpr>());
-  binder.DecodeAllParams();
+  binder.DecodeAllParams(tensor_views.value_or(ffi::Array<int64_t>()));
 
   auto result = binder.Finalize();
   bool need_set_device = result.var_defs.count(device_id.get());

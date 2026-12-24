@@ -147,6 +147,10 @@ TVM_TIRX_DLL Function RenewDef(Function func);
  */
 namespace attr {
 
+/*! \brief Packed argument positions that require checked DLTensor descriptors. */
+inline constexpr ffi::reflection::AttrKey<ffi::Array<int64_t>> kTensorViewParams{
+    "tirx.tensor_view_params"};
+
 /*!
  * \brief Ordered launch-parameter tags for a device kernel.
  *
