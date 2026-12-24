@@ -40,6 +40,7 @@ per-instruction generated or hand-written code:
 from tvm_ffi import get_global_func, register_global_func, structural_equal
 
 from tvm_tirx.backend.cuda.codegen.registry import register_codegen
+from tvm_tirx.backend.cuda.codegen.schema import device_intrinsic
 from tvm_tirx.backend.cuda.codegen.utils import parse_str
 from tvm_tirx.backend.cuda.op import cvta_generic_to_shared, func_call
 from tvm_tirx.ir import Call, CallEffectKind, IntImm, Op, StringImm, TensorLoad, const
@@ -71,6 +72,7 @@ _SCOPE_SHARED_DYN = MemoryScope("shared.dyn")
 _EFFECT_OPAQUE = CallEffectKind.Opaque.value
 _EFFECT_PURE = CallEffectKind.Pure.value
 _ADDR_OP_NAME = "tirx.ptx.addr"
+_LOCAL_ADDRESS_OP_NAME = "tirx.cuda.cvta_generic_to_local"
 _INT32_MIN = -(1 << 31)
 _INT32_MAX = (1 << 31) - 1
 _INTEGER_DTYPES = frozenset(
@@ -126,6 +128,33 @@ def register_addr() -> None:
             get_global_func("script.printer.PTXCallDocTranslate")(),
         )
     register_codegen("ptx.addr")(_unconsumed_addr_codegen)
+    op.expose()
+
+
+def register_local_address() -> None:
+    """Register the conversion of a C++ pointer to an address in the local window.
+
+    The value form of ``T.ptx.cvta.to.local.u64``, which an address operand can
+    hold as an expression, as ``cvta_generic_to_shared`` is for shared memory.
+    """
+    get_global_func("ir.RegisterOp")(
+        _LOCAL_ADDRESS_OP_NAME, "Local-window address of a generic pointer"
+    )
+    register_op_attr(_LOCAL_ADDRESS_OP_NAME, "TCallEffectKind", _EFFECT_PURE)
+    register_op_attr(_LOCAL_ADDRESS_OP_NAME, "TFixedReturnType", PrimType("uint64"))
+    op = Op.get(_LOCAL_ADDRESS_OP_NAME)
+    op.add_arg("ptr", "The generic pointer.")
+    device_intrinsic(
+        "cuda.cvta_generic_to_local",
+        c_signature="(const void* p)",
+        body=(
+            "    uint64_t address;\n"
+            '    asm("cvta.to.local.u64 %0, %1;" : "=l"(address) : "l"(p));\n'
+            "    return address;"
+        ),
+        return_type="uint64_t",
+        tvm_return_type="uint64",
+    )
     op.expose()
 
 
@@ -558,6 +587,12 @@ def _coerce_typed(entry, slot, values, mod_map):
     return [const(v, dtype) if isinstance(v, int | float) else v for v in values]
 
 
+def _is_opaque_handle(ty) -> bool:
+    """Whether a pointer type is ``void*``: bits whose address space its author knows."""
+    element = ty.element_type
+    return isinstance(element, PrimType) and element.dtype == PrimType("void").dtype
+
+
 def _coerce_address(entry, slot, value, mod_map):
     """Coerce an address-like operand (``role`` addr or ptr)."""
     ty = getattr(value, "ty", None)
@@ -595,6 +630,13 @@ def _coerce_address(entry, slot, value, mod_map):
                 f"{entry.name}: operand '{slot.name}' is a {space or 'generic'} address "
                 f"but got a shared-scope pointer"
             )
+        if space == "local" and not _is_opaque_handle(ty):
+            # `&local[i]` is a generic address, like every C++ pointer, while
+            # ld.local/st.local take an address inside the local window (ISA
+            # 6.4: any other state space is undefined behavior). A handle can
+            # hold an address its author has converted and stays as it is.
+            address = call_intrin(_LOCAL_ADDRESS_OP_NAME, value, ty="uint64")
+            return reinterpret(address, ty="handle")
         return value
     if isinstance(ty, PrimType) and ty.dtype == "uint64":
         # A 64-bit address handle, e.g. T.address_of(tensormap). The helper
