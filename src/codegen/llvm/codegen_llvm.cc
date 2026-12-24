@@ -33,6 +33,7 @@
 #include <tvm/ir/prim/op.h>
 #include <tvm/runtime/memory_scope.h>
 #include <tvm/tirx/function.h>
+#include <tvm/tirx/op/abi.h>
 #include <tvm/tirx/op/annotation.h>
 #include <tvm/tirx/op/gpu.h>
 #include <tvm/tirx/op/memory.h>
@@ -2248,7 +2249,16 @@ void CodeGenLLVM::Dispatch_(const IfObj* op) {
     this->Dispatch(op->else_case.value());
     builder_->CreateBr(end_block);
   } else {
-    builder_->CreateCondBr(cond, then_block, end_block, md_very_likely_branch_);
+    // A one-sided error guard has the opposite bias to a guarded computation.
+    const auto& stmts = op->then_case->seq;
+    auto* last = stmts.empty() ? nullptr : stmts.back().as<EvaluateObj>();
+    auto* call = last ? last->value.as<CallObj>() : nullptr;
+    if (call && call->op.same_as(tirx::throw_last_error_op())) {
+      builder_->CreateCondBr(builder_->CreateNot(cond), end_block, then_block,
+                             md_very_likely_branch_);
+    } else {
+      builder_->CreateCondBr(cond, then_block, end_block, md_very_likely_branch_);
+    }
     builder_->SetInsertPoint(then_block);
     this->Dispatch(op->then_case);
     builder_->CreateBr(end_block);
