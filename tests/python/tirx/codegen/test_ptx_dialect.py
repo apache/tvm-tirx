@@ -149,6 +149,41 @@ def test_ptx_st_shared_coercion():
     assert "cvta_generic_to_shared" in src
 
 
+def test_ptx_local_pointer_is_converted_once():
+    @T.function
+    def kernel(out: T.Tensor((1,), "uint32")):
+        T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32))
+        array = T.alloc_local((4,), "uint32")
+        T.ptx.st.local_.u32(array.ptr_to([0]), T.uint32(7))
+        T.ptx.ld.local_.u32(array[1], array.ptr_to([0]))
+        T.ptx.ld.local_.v2.u32(array[2], array[3], array.ptr_to([0]))
+        out[0] = array[1] + array[2] + array[3]
+
+    src = _cuda_source(kernel)
+    assert 'asm("cvta.to.local.u64 %0, %1;" : "=l"(address) : "l"(p));' in src
+    body = src[src.rindex("__global__") :]
+    for op in ("st_local_u32", "ld_local_u32", "ld_vec_local_v2_u32"):
+        (line,) = [line for line in body.splitlines() if op in line]
+        assert line.count("cvta_generic_to_local(") == 1, line
+
+
+def test_ptx_local_converted_address_stays():
+    """An address the author has converted, and a generic load, take no conversion."""
+
+    @T.function
+    def kernel(out: T.Tensor((1,), "uint32")):
+        T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32))
+        array = T.alloc_local((4,), "uint32")
+        window = T.alloc_local((1,), "uint64")
+        T.ptx.cvta.to.local_.u64(window[0], array.ptr_to([0]))
+        T.ptx.st.local_.u32(window[0], T.uint32(7))
+        T.ptx.st.local_.u32(T.reinterpret(window[0], ty="handle"), T.uint32(7))
+        T.ptx.ld.u32(array[1], array.ptr_to([0]))
+        out[0] = array[1]
+
+    assert "cvta_generic_to_local" not in _cuda_source(kernel)
+
+
 def test_ptx_explicit_cvta():
     @T.function
     def kernel(out: T.Tensor((1,), "uint64")):
