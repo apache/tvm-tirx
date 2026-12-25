@@ -224,16 +224,49 @@ must specify one, even when the kernel names differ. A qualified launch
 requires a matching entry in ``cuda.cubin`` at compile time. CUDA checks
 the actual kernel name on first use.
 
-The ``cuda.cubin`` attribute selects direct launch lowering. Without an
-image, unqualified calls using ``T.cuda.LaunchConfig`` still follow the
-ordinary packed-call path. A launch configuration alone does not select
-a precompiled image.
+Standalone generated kernels and temporary storage
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Set ``cuda.standalone`` to ``True`` on an IRModule to embed the generated
+kernels in a native host object. No precompiled image is needed. The same
+option is available through ``I.module_attrs``. With no opt-in, cubin or
+checked CUDA calls, generated kernels use the usual runtime imports.
+A false flag does not disable the standalone path selected by
+``cuda.cubin`` or checked calls. A launch configuration alone cannot
+select a precompiled entry.
+
+.. code-block:: python
+
+   @T.function
+   def pipeline(x: T.Tensor((32,), T.float32)):
+       tmp = T.alloc_tensor(ty_args=[T.Tensor((32,), T.float32)])
+       with T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32)):
+           i = T.cuda.thread_idx("x")
+           tmp[i] = x[i] + T.float32(1)
+       with T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32)):
+           j = T.cuda.thread_idx("x")
+           x[j] = tmp[j] * T.float32(2)
+
+   mod = tvm_tirx.IRModule.from_expr(pipeline).with_attr("cuda.standalone", True)
+   ex = tvm_tirx.compile(mod, target="cuda")
+   ex.export_library("pipeline.so")
+
+The local GPU tensor in this example lives across two launches. Each
+host allocation uses ``cudaMallocAsync`` and queues ``cudaFreeAsync``
+on its stream when the entry exits, including early returns and errors.
+The device must support stream-ordered allocation. Keep the device,
+context and current stream stable for the duration of the call.
+
+Use compact global tensors with positive extents and byte-sized or wider
+scalar elements. Allocate outside loops and pass the tensor or its data
+pointer directly to kernels. All uses of each temporary must select the
+same stream. Either omit the stream consistently or use a single handle
+bound before allocation. For other lifetimes, layouts or stream patterns,
+pass preallocated storage as an argument. Device shared memory remains
+independent of these host allocations.
 
 Standalone wrappers target native 64-bit Linux and cannot import external
-runtime modules. Pass temporary device storage between launches as a
-preallocated tensor argument. Host-side ``T.alloc_tensor`` requires TIRx
-runtime workspace callbacks. Device-side shared memory remains available.
-A launch without tensor arguments uses the current CUDA context. If the
+runtime modules. A launch without tensor arguments uses the current CUDA context. If the
 calling thread has no context, the wrapper initializes one on the current
 device. The GPU must support each image that executes.
 
