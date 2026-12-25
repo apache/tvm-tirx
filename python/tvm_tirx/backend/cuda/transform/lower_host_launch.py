@@ -55,17 +55,17 @@ def _get_library(init_ptr, key):
 
 def _set_shared_memory(fn, device, shared):
     with T.if_(shared > 0), T.then_():
-        static = T.cuda.driver("cuFuncGetAttribute", _STATIC_SMEM, fn, out="int32")
-        limit = T.cuda.driver("cuDeviceGetAttribute", _DEFAULT_SMEM_LIMIT, device, out="int32")
+        static = T.cuda.driver.cuFuncGetAttribute(_STATIC_SMEM, fn)
+        limit = T.cuda.driver.cuDeviceGetAttribute(_DEFAULT_SMEM_LIMIT, device)
         total = T.bind_(shared + T.Cast("int64", static), name="total")
         with T.if_(total > T.Cast("int64", limit)), T.then_():
-            optin = T.cuda.driver("cuDeviceGetAttribute", _OPTIN_SMEM_LIMIT, device, out="int32")
+            optin = T.cuda.driver.cuDeviceGetAttribute(_OPTIN_SMEM_LIMIT, device)
             T.assert_(
                 total <= T.Cast("int64", optin),
                 ("ValueError", ["Requested shared memory exceeds the CUDA device limit"]),
             )
             # Concurrent launches on this device must set the same limit.
-            T.cuda.driver("cuFuncSetAttribute", fn, _MAX_DYNAMIC_SMEM, optin - static)
+            T.cuda.driver.cuFuncSetAttribute(fn, _MAX_DYNAMIC_SMEM, optin - static)
 
 
 def _make_launch_config(grid, block, shared, device, has_stream, stream):
@@ -119,19 +119,19 @@ def _launch_template():
         has_stream: T.bool,
         stream: T.handle,
     ):
-        device = T.cuda.runtime("cudaGetDevice", out="int32")
+        device = T.cuda.runtime.cudaGetDevice()
         library = _get_library(init_ptr, key)
         # A tensor-free entry can be the first CUDA call on this thread.
         # Preserve any current context, including a non-primary one.
-        context = T.cuda.driver("cuCtxGetCurrent", out="handle")
+        context = T.cuda.driver.cuCtxGetCurrent()
         if T.reinterpret(context, ty="uint64") == T.uint64(0):
-            T.cuda.runtime("cudaSetDevice", device)
+            T.cuda.runtime.cudaSetDevice(device)
         # The library is shared, but the CUfunction belongs to the current context.
-        kernel = T.cuda.driver("cuLibraryGetKernel", library, name, out="handle")
-        fn = T.cuda.driver("cuKernelGetFunction", kernel, out="handle")
+        kernel = T.cuda.driver.cuLibraryGetKernel(library, name)
+        fn = T.cuda.driver.cuKernelGetFunction(kernel)
         _set_shared_memory(fn, device, shared)
         config = _make_launch_config((gx, gy, gz), (bx, by, bz), shared, device, has_stream, stream)
-        T.cuda.driver("cuLaunchKernelEx", config, fn, params, _null())
+        T.cuda.driver.cuLaunchKernelEx(config, fn, params, _null())
 
     return launch
 
@@ -143,7 +143,7 @@ def _library_callbacks():
     @T.function(private=True)
     def load_library(out: T.Ptr(T.Ptr(T.void)), image: T.handle) -> T.int32:
         null = _null()
-        T.cuda.driver("cuLibraryLoadData", as_handle(out), image, null, null, 0, null, null, 0)
+        T.cuda.driver.cuLibraryLoadData(as_handle(out), image, null, null, 0, null, null, 0)
         return 0
 
     @T.function(private=True)

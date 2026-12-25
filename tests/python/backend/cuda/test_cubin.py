@@ -53,6 +53,94 @@ def _wrapper():
     return wrapper
 
 
+def test_checked_cuda_dot_syntax():
+    @T.function
+    def dot(ptr: T.handle) -> T.int32:
+        T.cuda.driver.cuInit(0)
+        T.cuda.runtime.cudaGetLastError()
+        T.cuda.driver.cuCtxGetCurrent(ptr)
+        device = T.cuda.driver.cuDeviceGet(0)
+        T.cuda.runtime.cudaSetDevice(device)
+        return T.cuda.runtime.cudaGetDevice(out="int32")
+
+    @T.function
+    def named(ptr: T.handle) -> T.int32:
+        T.cuda.driver("cuInit", 0)
+        T.cuda.runtime("cudaGetLastError")
+        T.cuda.driver("cuCtxGetCurrent", ptr)
+        device = T.cuda.driver("cuDeviceGet", 0, out="int32")
+        T.cuda.runtime("cudaSetDevice", device)
+        return T.cuda.runtime("cudaGetDevice", out="int32")
+
+    tvm_tirx.ir.assert_structural_equal(dot.body, named.body, map_free_vars=True)
+    with pytest.raises(TypeError, match="cuInit expects"):
+        T.cuda.driver.cuInit()
+    with pytest.raises(TypeError, match="output pointer"):
+        T.cuda.runtime.cudaGetDevice(1)
+    with pytest.raises(TypeError, match=r"cudaGetDevice.*handle"):
+        T.cuda.runtime.cudaGetDevice(out="handle")
+    with pytest.raises(AttributeError):
+        T.cuda.driver.raw
+
+
+def test_kernel_signature():
+    entry = T.cuda.kernel("ops.run", args=("handle", "int32"))
+    x = T.Var("x", T.Tensor((32,), T.float32))
+    a = T.cuda.launch(entry, 1, 32, (x, 32))
+    b = T.cuda.launch("ops.run", 1, 32, (x.data, 32))
+    tvm_tirx.ir.assert_structural_equal(a, b)
+    with pytest.raises(TypeError, match=r"ops\.run argument 2 expects int32, got int64"):
+        T.cuda.launch(entry, 1, 32, (x, T.int64(32)))
+    with pytest.raises(TypeError, match=r"ops\.run argument 1 expects handle"):
+        T.cuda.launch(entry, 1, 32, (32, 32))
+    with pytest.raises(TypeError, match=r"ops\.run expects 2"):
+        T.cuda.launch(entry, 1, 32, (x,))
+    with pytest.raises(TypeError, match="ABI"):
+        T.cuda.kernel("run", args=("int4",))
+    T.cuda.launch(T.cuda.kernel("other.run", args=()), 1, 1)
+
+
+def test_scoped_stream_operands():
+    config = T.cuda.LaunchConfig(grid=1, block=32)
+
+    @T.function
+    def scoped(x: T.Tensor((32,), T.int32), a: T.handle, b: T.handle, event: T.handle):
+        with T.cuda.stream(a):
+            T.cuda.launch("ping", 1, 1)
+            T.cuda.record_event(event)
+            with T.cuda.stream(b):
+                T.cuda.wait_event(event)
+                T.cuda.launch("ping", 1, 1, stream=T.cuda.default_stream())
+            with T.device_entry(launch=config):
+                i = T.cuda.thread_idx("x")
+                x[i] = 0
+        T.cuda.launch("ping", 1, 1)
+
+    @T.function
+    def explicit(x: T.Tensor((32,), T.int32), a: T.handle, b: T.handle, event: T.handle):
+        T.cuda.launch("ping", 1, 1, stream=a)
+        T.cuda.driver("cuEventRecord", event, a)
+        T.cuda.driver("cuStreamWaitEvent", b, event, 0)
+        T.cuda.launch("ping", 1, 1, stream=T.cuda.default_stream())
+        with T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32, stream=a)):
+            i = T.cuda.thread_idx("x")
+            x[i] = 0
+        T.cuda.launch("ping", 1, 1)
+
+    tvm_tirx.ir.assert_structural_equal(scoped.body, explicit.body, map_free_vars=True)
+    assert config.stream is None
+    with pytest.raises(TypeError, match="stream handle"):
+        with T.cuda.stream(1):
+            pass
+    with pytest.raises(ValueError, match="stream="):
+        T.cuda.record_event(T.cuda.default_stream())
+    with pytest.raises(TypeError, match="event handle"):
+        with T.cuda.stream(T.cuda.default_stream()):
+            T.cuda.wait_event(1)
+    with pytest.raises(ValueError, match="stream="):
+        T.cuda.wait_event(T.cuda.default_stream())
+
+
 def test_launch_tensor_args():
     """Compact tensors and explicit pointers use the same kernel call IR."""
     n = T.dynamic("n")
@@ -662,13 +750,53 @@ def test_compile_cubin(host, cubin, tmp_path, monkeypatch):
 @pytest.mark.gpu
 @pytest.mark.skipif(sys.platform != "linux" or not env.has_cuda(), reason="requires Linux and CUDA")
 @pytest.mark.parametrize("host", ["c", "llvm"])
+def test_scoped_stream_execution(host, cubin):
+    entry = T.cuda.kernel("ops.add_one", args=("handle", "handle", "int32"))
+
+    @T.function
+    def run(x: T.Tensor((32,), T.float32), a: T.handle, b: T.handle, event: T.handle):
+        with T.cuda.stream(a):
+            T.cuda.launch(entry, 1, 32, (x, x, 32))
+            T.cuda.record_event(event)
+        with T.cuda.stream(b):
+            T.cuda.wait_event(event)
+            with T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32)):
+                i = T.cuda.thread_idx("x")
+                x[i] = x[i] * T.float32(2)
+
+    from cuda.bindings import driver
+
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
+    mod = tvm_tirx.IRModule.from_expr(run).with_attr("cuda.cubin", {"ops": cubin})
+    ex = tvm_tirx.compile(mod, target=target)
+    values = np.arange(32, dtype="float32")
+    dev = tvm_tirx.cuda(0)
+    x = tvm_tirx.runtime.tensor(values, dev)
+    a, b = dev.create_raw_stream(), dev.create_raw_stream()
+    try:
+        status, event = driver.cuEventCreate(0)
+        assert int(status) == 0
+        try:
+            ex["run"](x, ctypes.c_void_p(a), ctypes.c_void_p(b), ctypes.c_void_p(int(event)))
+            dev.sync(b)
+            np.testing.assert_array_equal(x.numpy(), (values + 1) * 2)
+        finally:
+            driver.cuEventDestroy(event)
+    finally:
+        dev.free_raw_stream(a)
+        dev.free_raw_stream(b)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(sys.platform != "linux" or not env.has_cuda(), reason="requires Linux and CUDA")
+@pytest.mark.parametrize("host", ["c", "llvm"])
 def test_checked_calls_without_cubin(host, tmp_path):
     @T.function
     def query(ordinal: T.int32) -> T.int32:
         T.cuda.driver("cuInit", 0)
-        device = T.cuda.driver("cuDeviceGet", ordinal, out="int32")
-        T.cuda.runtime("cudaSetDevice", device)
-        return T.cuda.runtime("cudaGetDevice", out="int32")
+        device = T.cuda.driver.cuDeviceGet(ordinal)
+        T.cuda.runtime.cudaSetDevice(device)
+        return T.cuda.runtime.cudaGetDevice()
 
     target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
     ex = tvm_tirx.compile(query, target=target)
