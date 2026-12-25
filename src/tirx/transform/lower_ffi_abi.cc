@@ -687,6 +687,15 @@ class ABIRewriter : public StmtExprMutator {
 
   // Preparatory statements for the current statement.
   ffi::Array<Stmt> pending_stmts_;
+  // Bind a lazy predicate only if its arm needs a descriptor guard. Nested
+  // predicates must themselves be evaluated only in the selected parent arm.
+  struct LazyArm {
+    PrimExpr condition;
+    bool positive{true};
+    bool bound{false};
+  };
+  std::vector<LazyArm*> lazy_arms_;
+  size_t metadata_setup_{0};
   // Packed argument, shape, and DLTensor scratch for this function or parallel body.
   PackedCallBuilder packed_call_builder_;
   // Lexical device type for DLTensor descriptors, inherited through nested calls.
@@ -853,7 +862,52 @@ class ABIRewriter : public StmtExprMutator {
                 {frame, IntImm::Int32(index), IntImm::Int32(kDLTensorAddr)});
   }
 
+  Expr ReadDimension(const CallObj* call, bool strides) {
+    auto handle = Rewrite(call->args[0]).as_or_throw<Var>();
+    auto constant = call->args[1].as<IntImm>();
+    TVM_FFI_CHECK(constant && constant.value()->value.as<int>(), ValueError)
+        << "Expected a constant int32 tensor axis";
+    int axis = *constant.value()->value.as<int>();
+    TVM_FFI_CHECK(axis > INT32_MIN && axis < INT32_MAX, ValueError) << "Invalid tensor axis";
+    auto field = [&](int kind, Type type) {
+      return Call(type, abi_field_get_op(), {handle, IntImm::Int32(0), IntImm::Int32(kind)});
+    };
+    auto rank = field(kDLTensorNDim, PrimType::Int(32)).as_or_throw<PrimExpr>();
+    auto ptr = field(strides ? kDLTensorStrides : kDLTensorShape, PtrType(PrimType::Int(64)));
+    PrimExpr active = IntImm::Bool(true);
+    for (LazyArm* arm : lazy_arms_) {
+      if (!arm->bound) {
+        PrimVar predicate("predicate", PrimType::Bool());
+        pending_stmts_.push_back(
+            Bind(predicate, tvm::if_then_else(active, arm->condition, IntImm::Bool(false))));
+        ++metadata_setup_;
+        arm->condition = predicate;
+        arm->bound = true;
+      }
+      active = active && (arm->positive ? arm->condition : !arm->condition);
+    }
+    auto guard = [&](PrimExpr condition, const char* message) {
+      auto check = Require(condition, StringImm("ValueError"), StringImm(message));
+      pending_stmts_.push_back(lazy_arms_.empty() ? check : If(active, check));
+      ++metadata_setup_;
+    };
+    guard(rank >= (axis < 0 ? -axis : axis + 1), "TensorView axis out of bounds");
+    if (strides) {
+      guard(!Call(PrimType::Bool(), isnullptr_op(), {ptr}).as_or_throw<PrimExpr>(),
+            "Missing explicit strides");
+    }
+    PrimExpr index = axis < 0 ? rank + axis : IntImm::Int32(axis);
+    return Call(PrimType::Int(64), abi_field_get_op(),
+                {ptr, index, IntImm::Int32(kInt64ArrayElem)});
+  }
+
   UnchangedOr<Expr> Mutate_(const CallObj* call, InplaceMode mode) final {
+    if (call->op.same_as(abi_field_get_op())) {
+      auto* kind = call->args[2].as<IntImmObj>();
+      if (kind && (kind->value == kDLTensorShapeElement || kind->value == kDLTensorStrideElement)) {
+        return ReadDimension(call, kind->value == kDLTensorStrideElement);
+      }
+    }
     if (!call->op.same_as(call_packed_op()) && !call->op.same_as(call_cpacked_op())) {
       if (call->op.same_as(prim::if_then_else_op())) {
         return MutateIfThenElse(call, mode);
@@ -937,16 +991,22 @@ class ABIRewriter : public StmtExprMutator {
     return prim::Let(var, value, body, op->loc);
   }
 
-  // Only the condition can prepare statements before the conditional expression.
+  // Only descriptor checks can be predicated. Other setup in a lazy arm
+  // still requires a statement-level conditional.
   Expr MutateIfThenElse(const CallObj* op, InplaceMode mode) {
-    Expr condition = Mutate(op->args[0], mode).ValueOrUnchanged(op->args[0]);
+    LazyArm arm{Mutate(op->args[0], mode).ValueOrUnchanged(op->args[0]).as_or_throw<PrimExpr>()};
     size_t before_arms = pending_stmts_.size();
+    size_t before_checks = metadata_setup_;
+    lazy_arms_.push_back(&arm);
     Expr yes = Mutate(op->args[1], mode).ValueOrUnchanged(op->args[1]);
+    arm.positive = false;
     Expr no = Mutate(op->args[2], mode).ValueOrUnchanged(op->args[2]);
-    TVM_FFI_CHECK(pending_stmts_.size() == before_arms, ValueError)
+    lazy_arms_.pop_back();
+    TVM_FFI_CHECK(pending_stmts_.size() - before_arms == metadata_setup_ - before_checks,
+                  ValueError)
         << "The true and false values of `if_then_else` must be free of setup statements. "
            "Use a statement `if` and evaluate each value inside its branch.";
-    return Call(op->ty, op->op, {condition, yes, no}, op->attrs, op->ty_args, op->loc);
+    return Call(op->ty, op->op, {arm.condition, yes, no}, op->attrs, op->ty_args, op->loc);
   }
 
   // A discarded call still owns the tagged value written to its scratch result cell.
@@ -1022,14 +1082,22 @@ class ABIRewriter : public StmtExprMutator {
   }
 
   UnchangedOr<Stmt> Mutate_(const WhileObj* loop, InplaceMode mode) final {
+    size_t before_checks = metadata_setup_;
     PrimExpr condition = Mutate(loop->condition, mode).ValueOrUnchanged(loop->condition);
-    TVM_FFI_CHECK(pending_stmts_.empty(), ValueError)
+    TVM_FFI_CHECK(pending_stmts_.size() == metadata_setup_ - before_checks, ValueError)
         << "The `while` condition requires setup statements. Use `while True`, evaluate the "
            "condition at the top of the loop, and `break` when it is false.";
     SeqStmt body = scopes_.WithNewScope([&] {
       scopes_.Current().is_loop = true;
       return Mutate(loop->body, mode).ValueOrUnchanged(loop->body);
     });
+    if (!pending_stmts_.empty()) {
+      // Re-evaluate lazy metadata guards on every iteration, including continue.
+      auto checks = std::exchange(pending_stmts_, {});
+      checks.push_back(If(!condition, Break(loop->loc)));
+      checks.push_back(body);
+      return While(IntImm::Bool(true), SeqStmt(checks), loop->loc);
+    }
     return While(condition, body, loop->loc);
   }
 

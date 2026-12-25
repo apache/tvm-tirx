@@ -26,10 +26,14 @@
 #include <tvm/ir/prim/expr.h>
 #include <tvm/ir/prim/op.h>
 #include <tvm/runtime/logging.h>
+#include <tvm/tirx/function.h>
 #include <tvm/tirx/layout.h>
+#include <tvm/tirx/op/abi.h>
 #include <tvm/tirx/script/ir_builder/ir.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/tile/thread_scope.h>
+
+#include <algorithm>
 
 #include "./utils.h"
 
@@ -247,6 +251,48 @@ TVM_FFI_STATIC_INIT_BLOCK() {
              TVM_FFI_THROW(InternalError)
                  << "ValueError: Unexpected type for TIR Arg: " << obj->GetTypeKey();
              throw;
+           })
+      .def("script.ir_builder.tirx.HostSelection",
+           [](ffi::Array<Expr> keys) {
+             const auto& frames = IRBuilder::Current()->frames;
+             for (auto it = frames.rbegin(); it != frames.rend(); ++it) {
+               if (auto region = (*it).as<ir::RegionFrame>()) {
+                 auto name = region.value()->op->name;
+                 TVM_FFI_CHECK(name != "tirx.device_entry" && name != "tirx.device_scope" &&
+                                   name != "tirx.launch_thread",
+                               ValueError)
+                     << "TensorView and dispatch require host scope";
+               }
+               if (auto frame = (*it).as<FunctionFrame>()) {
+                 auto key = tvm::tirx::attr::kDispatchKeyParams.name;
+                 auto indices = frame.value()
+                                    ->attrs.Get(key)
+                                    .value_or(ffi::Array<int64_t>())
+                                    .cast<ffi::Array<int64_t>>();
+                 for (const auto& selector : keys) {
+                   for (size_t i = 0; i < frame.value()->args.size(); ++i) {
+                     if (selector.same_as(frame.value()->args[i]) &&
+                         std::find(indices.begin(), indices.end(), static_cast<int64_t>(i)) ==
+                             indices.end()) {
+                       indices.push_back(static_cast<int64_t>(i));
+                     }
+                   }
+                 }
+                 if (!indices.empty()) frame.value()->attrs.Set(key, indices);
+                 return;
+               }
+             }
+           })
+      .def("script.ir_builder.tirx.TensorViewArg",
+           [](ffi::String name) {
+             FunctionFrame frame = FindFunctionFrame("T.TensorView");
+             TVM_FFI_CHECK(!frame->is_private, ValueError) << "TensorView requires a packed entry";
+             auto key = tvm::tirx::attr::kTensorViewParams.name;
+             auto indices =
+                 frame->attrs.Get(key).value_or(ffi::Array<int64_t>()).cast<ffi::Array<int64_t>>();
+             indices.push_back(static_cast<int64_t>(frame->args.size()));
+             frame->attrs.Set(key, indices);
+             return Arg(name, Var(name, PtrType::VoidPtrType()));
            })
       .def("script.ir_builder.tirx.FuncName", FuncName)
       .def("script.ir_builder.tirx.FuncAttrs", FuncAttrs)

@@ -1632,9 +1632,7 @@ def test_tensor_alignment_attached_to_tensor_var():
             dev_id: T.let[T.int32] = T.abi_field_get(A_handle, 0, 9, ty="int32")
             with T.device_context(1, dev_id):
                 if not T.isnullptr(main_A_strides):
-                    assert 1 == T.Cast(
-                        "int32", T.abi_field_get(main_A_strides, 0, 17, ty="int64")
-                    ), (
+                    assert T.int64(1) == T.abi_field_get(main_A_strides, 0, 17, ty="int64"), (
                         "ValueError",
                         [
                             "Mismatched ",

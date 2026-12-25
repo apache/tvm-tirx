@@ -32,6 +32,7 @@
 #include <tvm/ir/prim/expr.h>
 #include <tvm/sym/analyzer.h>
 #include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
 #include <tvm/tirx/stmt.h>
 
 #include <string>
@@ -68,7 +69,7 @@ namespace tirx {
  *
  * 1. Construct with function metadata (func_name, params, v_packed_args,
  *    v_num_packed_args). The constructor emits arg count and null-pointer checks.
- * 2. Call DecodeAllParams(device_type, device_id)
+ * 2. Call DecodeAllParams()
  *    - Decodes, type-checks, and binds all packed arguments
  *    - Binds DLTensor tensors (shape, strides, dtype, device checks)
  * 3. Call Finalize() to get the three statement sequences and definition map.
@@ -132,7 +133,16 @@ class TVMFFIABIBuilder {
    *
    * Statements are routed to init_nest_, asserts_, or decl_tensors_.
    */
-  void DecodeAllParams();
+  void DecodeAllParams(const ffi::Array<int64_t>& tensor_views = {},
+                       const ffi::Array<int64_t>& dispatch_keys = {});
+
+  /*! \brief Instantiate a void specialization with already decoded descriptors and scalars. */
+  static SeqStmt BindSpecialization(Function func, const ffi::Array<Expr>& args);
+
+  /*! \brief Bind a compact signature shared by a finite set of static shapes. */
+  static ffi::Optional<ffi::Tuple<SeqStmt, ffi::Array<PrimExpr>, ffi::Array<SeqStmt>>> TryBindGroup(
+      const ffi::Array<Function>& functions, const ffi::Array<Expr>& args,
+      const ffi::Array<ffi::Array<int64_t>>& columns);
 
   /*!
    * \brief Finalize and consume the binder, returning generated statements and definitions.
@@ -146,6 +156,14 @@ class TVMFFIABIBuilder {
   Result Finalize();
 
  private:
+  TVMFFIABIBuilder(const ffi::String& func_name, const ffi::Array<Var>& params,
+                   const PrimExpr& device_type, const PrimExpr& device_id);
+  static ffi::Array<Stmt> BindInputs(ffi::String name, const ffi::Array<Var>& params,
+                                     const ffi::Array<Expr>& args);
+  void BindTensors();
+  void BindDevice(const Var& handle, int param_index, const std::string& buf_name,
+                  const ffi::reflection::AccessPath& param_path);
+
   // ── Assert helpers ────────────────────────────────────────────
 
   /*! \brief Convert various string types to StringImm for EmitAssert. */
@@ -175,7 +193,7 @@ class TVMFFIABIBuilder {
   // ── Binding submethods ─────────────────────────────────────────
 
   /*! \brief Type-check, load value, and bind one packed param. */
-  void DecodeParam(int param_index);
+  void DecodeParam(int param_index, bool tensor_view, bool dispatch_key);
 
   /*! \brief Load the i-th packed argument as the given type from the union value. */
   static Expr LoadTVMFFIAnyUnionValue(const Var& v_packed_args, int param_index, Type arg_type);
@@ -197,7 +215,8 @@ class TVMFFIABIBuilder {
    * \param type_index The variable holding the FFI type index.
    * \return The loaded argument value.
    */
-  Expr DecodeParamOpaqueHandle(int param_index, const PrimExpr& type_index);
+  Expr DecodeParamOpaqueHandle(int param_index, const PrimExpr& type_index,
+                               bool require_tensor = false);
 
   /*!
    * \brief Type-check and load a boolean argument.
@@ -262,15 +281,12 @@ class TVMFFIABIBuilder {
    * \brief DLTensor bind: ndim/dtype/shape/strides/data/device assertions.
    *
    * \param tensor The tensor definition to bind against.
-   * \param device_type The expected device type expression.
-   * \param device_id The expected device id expression.
    * \param handle The variable holding the DLTensor handle.
    * \param arg_name Human-readable name for error messages.
    * \param base_path Base ffi::reflection::AccessPath for the tensor parameter.
    */
-  Expr DecodeParamDLTensor(const TensorVar& tensor, const PrimExpr& device_type,
-                           const PrimExpr& device_id, const Var& handle,
-                           const std::string& arg_name, ffi::reflection::AccessPath base_path);
+  Expr DecodeParamDLTensor(const TensorVar& tensor, const Var& handle, const std::string& arg_name,
+                           ffi::reflection::AccessPath base_path);
 
   // ── DLTensor sub-helpers ───────────────────────────────────────
 
@@ -406,7 +422,9 @@ class TVMFFIABIBuilder {
   /*! \brief Raw packed-ABI handles decoded for tensor-typed parameters. */
   std::unordered_map<const VarObj*, Var> tensor_handles_;
   /*! \brief The packed args variable. */
-  Var v_packed_args_;
+  Var v_packed_args_{ffi::UnsafeInit{}};
+  // Required checks are lowered separately from user assertions.
+  bool required_checks_{true};
   /*! \brief The expected device type expression. */
   PrimExpr device_type_;
   /*! \brief The device id variable. */

@@ -1177,3 +1177,40 @@ def test_checked_cuda_call_recovery(host, cubin):
         run(x, y, 0, mode)
         dev.sync()
         np.testing.assert_array_equal(y.numpy(), [20])
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(sys.platform != "linux" or not env.has_cuda(), reason="requires Linux and CUDA")
+@pytest.mark.parametrize("host", ["c", "llvm"])
+def test_mixed_dispatch(host, cubin):
+    """Use a prebuilt launch and a generated kernel in a selected typed body."""
+
+    @T.jit
+    def update(x: T.Tensor((32,), T.float32), stream: T.handle, *, scale: T.constexpr):
+        T.cuda.launch("ops.add_one", 1, 32, (x, x, 32), stream=stream)
+        with T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32, stream=stream)):
+            i = T.cuda.thread_idx("x")
+            x[i] = x[i] * T.float32(scale)
+
+    @T.function
+    def run(x: T.TensorView, stream: T.handle, factor: T.int32):
+        with T.dispatch(factor, [2, 3]) as scale:
+            update(x, stream, scale=scale)
+
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
+    mod = tvm_tirx.IRModule.from_expr(run).with_attr("cuda.cubin", {"ops": cubin})
+    exe = tvm_tirx.compile(mod, target=target)
+    dev = tvm_tirx.cuda(0)
+    stream = dev.create_raw_stream()
+    try:
+        a = np.arange(32, dtype="float32")
+        x = tvm_tirx.runtime.tensor(a, dev)
+        with pytest.raises(ValueError, match="Unsupported dispatch"):
+            exe["run"](x, ctypes.c_void_p(stream), 4)
+        for scale in [2, 3]:
+            exe["run"](x, ctypes.c_void_p(stream), scale)
+            dev.sync(stream)
+            a = (a + 1) * scale
+            np.testing.assert_array_equal(x.numpy(), a)
+    finally:
+        dev.free_raw_stream(stream)

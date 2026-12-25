@@ -104,6 +104,10 @@ enum TVMStructFieldKind : int {
   kTVMFFIObjectHandle,
   // Type tag in the header of a concrete TVMFFIObject.
   kTVMFFIObjectTypeIndex,
+  // Checked, signed-axis metadata reads. LowerFFIABI expands these into
+  // ordinary descriptor and int64 array reads at the evaluation site.
+  kDLTensorShapeElement,
+  kDLTensorStrideElement,
 };
 
 /*!

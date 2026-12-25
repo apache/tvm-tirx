@@ -46,6 +46,16 @@
 namespace tvm {
 namespace tirx {
 
+/*! \brief Report a failed host precondition even when optional assertions are disabled. */
+inline Stmt Require(const PrimExpr& condition, StringImm kind, StringImm message) {
+  auto raise = Call(PrimType::Void(), call_extern_op(),
+                    {StringImm("TVMFFIErrorSetRaisedFromCStr"), kind, message},
+                    DictAttrs({{"c_header", ffi::String("tvm/ffi/c_api.h")}}));
+  return If(
+      prim::Not(condition),
+      SeqStmt({Evaluate(raise), Evaluate(Call(PrimType::Void(), throw_last_error_op(), {}))}));
+}
+
 /*! \brief Distinguish configured kernel launches from legacy packed calls. */
 inline bool IsConfiguredKernelCall(const CallObj* call) {
   const auto* attrs = call->attrs.as<CallFFIKernelAttr>();

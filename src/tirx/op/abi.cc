@@ -22,6 +22,7 @@
  * \brief TIRx abi operations.
  */
 #include <tvm/ffi/function.h>
+#include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/expr.h>
 #include <tvm/ir/op.h>
 #include <tvm/ir/prim/op.h>
@@ -121,6 +122,15 @@ const Op& abi_field_get_op() {
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
+  // Share the ABI field identifiers with frontends without duplicating their numbers.
+  ffi::reflection::GlobalDef().def("tirx.TensorMetadataFields", [] {
+    return ffi::Map<ffi::String, int64_t>{{"ndim", kDLTensorNDim},
+                                          {"shape", kDLTensorShapeElement},
+                                          {"strides", kDLTensorStrideElement},
+                                          {"code", kDLTensorTypeCode},
+                                          {"bits", kDLTensorTypeBits},
+                                          {"lanes", kDLTensorTypeLanes}};
+  });
   OpDef("tirx.abi_field_get")
       .signature(sig::arg("arr", "The array."), sig::arg<IntExpr>("index", "The index."),
                  sig::arg<IntExpr>("field", "The field index."))
