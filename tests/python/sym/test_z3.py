@@ -679,6 +679,42 @@ def test_z3_constant_signed_right_shift(bits, shift):
         assert solver.check(at_value, z3.Int("result") != expected) == z3.unsat
 
 
+def test_z3_unsigned_bit_operations_are_not_negative():
+    analyzer = Analyzer()
+    _require_z3(analyzer)
+
+    a = tirx.Var("a", "int64")
+    x = tirx.Var("x", "uint32")
+    one, top = (tvm_tirx.ir.IntImm("uint32", value) for value in (1, 1 << 31))
+    # x & top is 0 or 2 ** 31. It must not be dropped as a remainder below 4.
+    condition = a * 4 + tirx.bitwise_and(x, top).astype("int64") < 16
+    tvm_tirx.ir.assert_structural_equal(analyzer.simplify(condition), condition)
+    # Each value is 2 ** 31 or more for some x, which is negative as an int32.
+    for value in [
+        tirx.bitwise_or(x, top),
+        tirx.bitwise_xor(x, top),
+        tirx.bitwise_not(x),
+        tirx.shift_left(x, one),
+    ]:
+        assert not analyzer.can_prove(value < top)
+    # A right shift moves in zeros, so this result is between 2 ** 30 and 2 ** 31 - 1.
+    shifted = tirx.shift_right(tirx.bitwise_or(x, top), one)
+    assert not analyzer.can_prove(shifted < one)
+    assert not analyzer.can_prove(shifted >= top)
+
+
+def test_z3_cast_to_or_from_unsigned_wraps():
+    analyzer = Analyzer()
+    _require_z3(analyzer)
+
+    x = tirx.Var("x", "uint32")
+    # A value of 2 ** 31 or more is negative as an int32.
+    with_sign_bit = tirx.bitwise_or(x, tvm_tirx.ir.IntImm("uint32", 1 << 31))
+    assert not analyzer.can_prove(with_sign_bit.astype("int32") > 5)
+    # A uint8 keeps only the low 8 bits.
+    assert not analyzer.can_prove(x.astype("uint8").astype("uint32") == x)
+
+
 def test_z3_shift_left_lower_bound():
     analyzer = Analyzer()
     analyzer_context = tvm_tirx.sym.ConstraintContext()
