@@ -222,9 +222,9 @@ void OpenCLModuleObj::Init() {
   // passed directly to clCreateProgramWithBinary in InstallKernel.
   if (fmt_ == "cl") {
     parsed_kernels_ = SplitKernels(std::string(code_.data(), code_.size()));
-    TVM_FFI_ICHECK(!parsed_kernels_.empty()) << "The OpenCL module expects a kernel delimited "
-                                             << "source from code generation, but no kernel "
-                                             << "delimiter was found.";
+    TVM_FFI_ICHECK(!parsed_kernels_.empty())
+        << "The OpenCL module expects a kernel delimited "
+        << "source from code generation, but no kernel " << "delimiter was found.";
     TVM_FFI_ICHECK_EQ(fmap_.size(), parsed_kernels_.size())
         << "The number of parsed kernel sources does not match the number of kernel functions";
   }
@@ -270,7 +270,12 @@ cl_kernel OpenCLModuleObj::InstallKernel(cl::OpenCLWorkspace* w, cl::OpenCLThrea
     // build program
     cl_int err;
     cl_device_id dev = w->devices[device_id];
-    err = clBuildProgram(programs_[func_name][device_id], 1, &dev, nullptr, nullptr, nullptr);
+    const char* options = nullptr;
+    if (fmt_ == "cl" && parsed_kernels_.at(func_name).find("qcom_reqd_sub_group_size(\"full\")") !=
+                            std::string::npos) {
+      options = "-cl-std=CL3.0";
+    }
+    err = clBuildProgram(programs_[func_name][device_id], 1, &dev, options, nullptr, nullptr);
     if (err != CL_SUCCESS) {
       size_t len;
       std::string log;

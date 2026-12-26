@@ -240,6 +240,14 @@ ffi::Any OpenCLWorkspace::GetAttr(Device dev, const ffi::String& name) {
   if (name == "image_pitch_alignment") {
     return static_cast<int64_t>(device_info[device_id].image_row_align);
   }
+  if (name == "supports_qcom_cooperative_matrix") {
+    return IsOpenCLExtensionSupported(device_id, "cl_qcom_kernel_cooperative_matrix") &&
+           IsOpenCLExtensionSupported(device_id, "cl_qcom_kernel_cooperative_matrix_conversion");
+  }
+  if (name == "supports_float16") {
+    return IsOpenCLExtensionSupported(device_id, "cl_khr_fp16") ||
+           IsOpenCLExtensionSupported(device_id, "cl_amd_fp16");
+  }
   return {};
 }
 

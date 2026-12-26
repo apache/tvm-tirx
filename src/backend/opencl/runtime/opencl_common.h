@@ -66,6 +66,7 @@
 
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -302,10 +303,15 @@ class OpenCLWorkspace : public DeviceAPI {
   bool IsOpenCLExtensionSupported(cl_device_id did, const std::string& name) {
     size_t reqd_size = 0;
     OPENCL_CALL(clGetDeviceInfo(did, CL_DEVICE_EXTENSIONS, 0, nullptr, &reqd_size));
-    std::vector<char> extn_buf(reqd_size);
+    std::string extn_buf(reqd_size, '\0');
     OPENCL_CALL(clGetDeviceInfo(did, CL_DEVICE_EXTENSIONS, reqd_size, extn_buf.data(), nullptr));
-    std::string extensions(extn_buf.data());
-    return (extensions.find(name) != std::string::npos);
+    if (!extn_buf.empty() && extn_buf.back() == '\0') extn_buf.pop_back();
+    std::istringstream extensions(std::move(extn_buf));
+    std::string extension;
+    while (extensions >> extension) {
+      if (extension == name) return true;
+    }
+    return false;
   }
 
   // is current clCommandQueue in profiling mode
