@@ -463,8 +463,8 @@ class CodeGenLLVM : public tvm::ExprFunctor<llvm::Value*(const Expr&)>,
    */
   virtual void SetTargetAttributes(llvm::Function* func);
   /*!
-   * \brief Emit LLVM IR for conversion functions __extendhfsf2 and __truncsfhf2
-   *        into the current llvm::Module.
+   * \brief Emit LLVM IR for conversion functions __extendhfsf2, __truncsfhf2,
+   *        and __truncdfhf2 into the current llvm::Module.
    *
    * \param use_float16_abi Whether to use floating-point or integer ABI.
    */
