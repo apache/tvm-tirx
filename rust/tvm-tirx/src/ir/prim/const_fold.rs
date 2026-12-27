@@ -139,11 +139,15 @@ pub(super) fn mul(a: &PrimExpr, b: &PrimExpr) -> Folded {
             return float_imm(ty, x * y);
         }
     }
-    if fa == Some(1.0) {
-        return keep(b);
+    if let Some(x) = fa {
+        if x == 1.0 {
+            return keep(b);
+        }
     }
-    if fb == Some(1.0) {
-        return keep(a);
+    if let Some(y) = fb {
+        if y == 1.0 {
+            return keep(a);
+        }
     }
     Ok(None)
 }
