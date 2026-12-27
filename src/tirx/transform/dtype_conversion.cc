@@ -85,6 +85,18 @@ PrimExpr DTypeConversion(PrimExpr src_value, PrimType tgt_dtype, RoundingMode ro
     } else if (bias_delta < 0) {
       ret = ret - (MakeConst(tgt_uint, -bias_delta) << tgt_fp.mantissa);
     }
+    if (src_dtype.MatchesCode(DLDataTypeCode::kDLFloat8_e8m0fnu) && mantissa_delta > 0 &&
+        bias_delta >= 0) {
+      // E8M0 has no zero encoding: code 0x00 encodes 2^-127, which is a subnormal in the
+      // target and cannot be produced by the bit shift above.
+      // Select is used because it supports vector conditions (if_then_else requires a scalar
+      // condition). MakeConst can handle both vector and scalar types.
+      PrimExpr min_value = tirx::reinterpret(
+          tgt_dtype, MakeConst(tgt_uint, (int64_t(1) << (tgt_fp.mantissa - 1)) +
+                                             (int64_t(bias_delta) << tgt_fp.mantissa)));
+      return Select(src_uint_value == MakeConst(src_uint, 0), min_value,
+                    tirx::reinterpret(tgt_dtype, ret));
+    }
     return tirx::reinterpret(tgt_dtype, ret);
   } else {
     // number of exponent bits mismatch.
