@@ -645,8 +645,14 @@ def _coerce_address(entry, slot, value, mod_map):
         # rather than a silent type pun.
         return reinterpret(value, ty="handle")
     if isinstance(ty, PrimType) and ty.dtype == "uint32":
-        raise ValueError(f"{entry.name}: uint32 address requires shared state space")
-    raise ValueError(f"{entry.name}: operand '{slot.name}' must be a pointer or uint64 handle")
+        raise ValueError(
+            f"{entry.name}: operand '{slot.name}' must be a pointer or uint64 handle, got uint32; "
+            f"a uint32 address requires shared state space"
+        )
+    raise ValueError(
+        f"{entry.name}: operand '{slot.name}' must be a pointer or uint64 handle, "
+        f"got {arg_dtype(value)}"
+    )
 
 
 def _validate_imm(entry, slot, value, mod_map):
@@ -951,16 +957,21 @@ class _InstrChain:
                 )
             except ValueError as err:
                 # Keep the exception; a lone candidate re-raises it untouched,
-                # and only the aggregate view needs entry names in front.
+                # and only the aggregate view orders them and adds missing entry names.
                 errors.append((entry, err))
         if len(hits) == 1:
             return hits[0][1]
         if not hits:
             if len(errors) == 1:
                 raise errors[0][1]
+            # The forms that miss no modifier are the likely ones, so they come first.
+            errors.sort(key=lambda item: "missing required modifier" in str(item[1]))
             raise ValueError(
                 "no ptx instruction matches these operands; candidates rejected it as:\n  "
-                + "\n  ".join(f"{e.name}: {err}" for e, err in errors)
+                + "\n  ".join(
+                    text if (text := str(err)).startswith(e.name) else f"{e.name}: {text}"
+                    for e, err in errors
+                )
             )
         raise AssertionError(  # a table bug, not a user error
             # The entries that ACCEPTED, not the ones that merely survived
