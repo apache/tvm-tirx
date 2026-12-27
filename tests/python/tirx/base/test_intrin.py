@@ -114,6 +114,29 @@ def test_round_intrinsics_on_int():
     assert tvm_tirx.tirx.isnan(tvm_tirx.tirx.const(10, "int32")).op.name == "prim.isnan"
 
 
+# bfloat16 has its own type code, which isinf (and so isfinite) used to reject with
+# "not supported for finiteness ops".
+@pytest.mark.parametrize("target", ["llvm", "cuda"])
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+@pytest.mark.parametrize(
+    "op, np_op",
+    [(tvm_tirx.tirx.isinf, np.isinf), (tvm_tirx.tirx.isfinite, np.isfinite)],
+    ids=["isinf", "isfinite"],
+)
+def test_finiteness_intrinsics_on_16_bit_floats(op, np_op, dtype, target):
+    if not tvm_tirx.testing.device_enabled(target):
+        pytest.skip(f"{target} not enabled")
+    gpu = target == "cuda"
+    func = tvm_tirx.compile(_unary_kernel(op, dtype, "bool", gpu=gpu), target=target)
+
+    dev = tvm_tirx.cuda(0) if gpu else tvm_tirx.cpu(0)
+    values = np.array([-np.inf, -1.5, 0.0, np.nan, 2.0, np.inf], dtype="float32")
+    a = tvm_tirx.runtime.tensor(values.astype(dtype), dev)
+    b = tvm_tirx.runtime.tensor(np.zeros(len(values), dtype="bool"), dev)
+    func(a, b)
+    np.testing.assert_array_equal(b.numpy(), np_op(values))
+
+
 def test_unary_intrin():
     test_funcs = [
         (tvm_tirx.tirx.exp, lambda x: np.exp(x)),

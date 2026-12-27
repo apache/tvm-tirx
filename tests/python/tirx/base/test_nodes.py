@@ -274,6 +274,7 @@ def test_infinity():
     assert str(tvm_tirx.tirx.infinity(ty="float16")) == 'T.float16("inf")'
     assert str(tvm_tirx.tirx.infinity(ty="float32")) == 'T.float32("inf")'
     assert str(tvm_tirx.tirx.infinity(ty="float64")) == 'T.float64("inf")'
+    assert str(tvm_tirx.tirx.infinity(ty="bfloat16")) == 'T.bfloat16("inf")'
 
 
 def test_isnan():

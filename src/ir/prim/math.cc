@@ -249,6 +249,8 @@ PrimExpr infinity(PrimType value_ty, Location loc) {
     } else if (dtype.bits() == 32 || dtype.bits() == 16) {
       return FloatImm(value_ty, std::numeric_limits<float>::infinity(), loc);
     }
+  } else if (dtype.MatchesElementType(DLDataTypeCode::kDLBfloat, 16)) {
+    return FloatImm(value_ty, std::numeric_limits<float>::infinity(), loc);
   }
   TVM_FFI_THROW(InternalError) << "Cannot decide infinity for type " << dtype;
   TVM_FFI_UNREACHABLE();
@@ -313,7 +315,8 @@ PrimExpr isinf(PrimExpr x, Location loc) {
   PrimType t = PrimType::Bool(x.ty().lanes());
   if (x.ty().MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt)) {
     return MakeConst(t, false, loc);
-  } else if (x.ty().MatchesCode(DLDataTypeCode::kDLFloat)) {
+  } else if (x.ty().MatchesCode(DLDataTypeCode::kDLFloat) ||
+             x.ty().MatchesElementType(DLDataTypeCode::kDLBfloat, 16)) {
     PrimExpr infX = infinity(x.ty(), loc);
     return abs(x, loc) == infX && !isnan(x, loc);
   } else {
