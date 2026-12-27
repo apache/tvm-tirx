@@ -2167,10 +2167,25 @@ UnchangedOr<PrimExpr> RewriteSimplifier::Impl::Mutate_(const prim::OrObj* op,
   return ret;
 }
 
+template <typename TNode>
+Expr RewriteSimplifier::Impl::MutateConditional(const TNode* op) {
+  // The condition is simplified several times: as it is, negated, and as the premise of each
+  // branch. Without reuse, nested conditions take exponential time.
+  const auto& premises = detail::TempConstraintScope::Query(analyzer_);
+  auto& results = detail::TempConstraintScope::ConditionalResults(analyzer_);
+  Expr expr = ffi::GetRef<Expr>(op);
+  std::tuple key(static_cast<const void*>(this), ffi::ObjectRef(expr),
+                 premises.empty() ? ffi::ObjectRef() : ffi::ObjectRef(premises.back()),
+                 recur_depth_);
+  if (auto it = results.find(key); it != results.end()) return it->second;
+  // The expression is part of the key, so it must not be updated in place.
+  UnchangedOr<Expr> result = SimplifierBase::Mutate_(op, InplaceMode::kDisallow);
+  return results.emplace(std::move(key), std::move(result).ValueOrUnchanged(expr)).first->second;
+}
+
 UnchangedOr<PrimExpr> RewriteSimplifier::Impl::Mutate_(const prim::SelectObj* op,
                                                        InplaceMode inplace_mode) {
-  PrimExpr ret =
-      SimplifierBase::Mutate_(op, inplace_mode).ValueOrUnchanged(ffi::GetRef<PrimExpr>(op));
+  PrimExpr ret = MutateConditional(op).as_or_throw<PrimExpr>();
   op = ret.as<prim::SelectObj>();
   if (op == nullptr) return ret;
   // Pattern var to match any expression
@@ -2238,7 +2253,10 @@ UnchangedOr<PrimExpr> RewriteSimplifier::Impl::Mutate_(const prim::RShiftObj* op
 
 UnchangedOr<Expr> RewriteSimplifier::Impl::Mutate_(const CallObj* op, InplaceMode inplace_mode) {
   // add condition context to if_then_else
-  Expr expr = SimplifierBase::Mutate_(op, inplace_mode).ValueOrUnchanged(ffi::GetRef<Expr>(op));
+  Expr expr =
+      op->op.same_as(prim::if_then_else_op())
+          ? MutateConditional(op)
+          : SimplifierBase::Mutate_(op, inplace_mode).ValueOrUnchanged(ffi::GetRef<Expr>(op));
   auto opt_ret = expr.as<PrimExpr>();
   if (!opt_ret) {
     return expr;

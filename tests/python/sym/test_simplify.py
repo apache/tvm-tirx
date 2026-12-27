@@ -174,5 +174,34 @@ def test_simplify_float_division():
     tvm_tirx.ir.assert_structural_equal(ry, sy)
 
 
+@pytest.mark.parametrize("select", [tirx.Select, tirx.if_then_else])
+def test_nested_conditions_stay_fast(select):
+    """The work follows the size of the expression, which doubles with each level."""
+    visited = []
+    for levels in (3, 4, 5):
+        value = tirx.Var("x0", "int32")
+        for x in [tirx.Var(f"x{i}", "int32") for i in range(1, levels + 1)]:
+            value = select(value < x, x, value)
+        analyzer = tvm_tirx.sym.Analyzer()
+        analyzer.simplify(value)
+        visited.append(analyzer.rewrite_simplify_stats.nodes_visited)
+    # Without reuse of the results, each level multiplies the work by more than 10.
+    assert visited[1] < 5 * visited[0] and visited[2] < 5 * visited[1], visited
+
+
+def test_reused_select_follows_nested_conditions():
+    """A result found inside a branch is not reused where its condition does not hold."""
+    a, b, x, y, z = (tirx.Var(name, "int32") for name in "abxyz")
+    select = tirx.Select
+    shared = select(x < 5, y, z)
+    inner = select(b < 0, shared, shared * 2)
+    expression = select(a < 0, select(x < 3, inner, inner), select(x >= 8, inner, inner))
+    small = select(b < 0, y, y * 2)
+    large = select(b < 0, z, z * 2)
+    at_least_8 = tirx.LE(tvm_tirx.ir.IntImm("int32", 8), x)
+    expected = select(a < 0, select(x < 3, small, inner), select(at_least_8, large, inner))
+    tvm_tirx.ir.assert_structural_equal(tvm_tirx.sym.Analyzer().simplify(expression), expected)
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()

@@ -35,7 +35,9 @@
 
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -728,6 +730,11 @@ class TVM_TIRX_DLL AnalyzerObj : public ffi::Object {
   ConstraintContext last_snapshot_;
   // Query-local premises, managed in LIFO order by TempConstraintScope.
   std::vector<Constraint> temp_constraints_;
+  // Simplified Selects and if_then_else calls of the active query. The key is the
+  // simplifier, the expression, the newest entry of temp_constraints_ and the recursion
+  // depth. Every entry is a new object, so the newest one identifies the whole list.
+  std::map<std::tuple<const void*, ffi::ObjectRef, ffi::ObjectRef, int64_t>, Expr>
+      conditional_results_;
   // Prevent reentry and reuse after an incomplete synchronization.
   bool synchronizing_{false};
   // Nested query count; synchronization requires zero active queries.

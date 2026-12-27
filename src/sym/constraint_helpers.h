@@ -144,11 +144,13 @@ class TempConstraintScope {
   ~TempConstraintScope() {
     analyzer_->temp_constraints_.erase(analyzer_->temp_constraints_.begin() + mark_,
                                        analyzer_->temp_constraints_.end());
-    --analyzer_->active_queries_;
+    // Durable premises can change only between queries.
+    if (--analyzer_->active_queries_ == 0) analyzer_->conditional_results_.clear();
   }
   static const std::vector<Constraint>& Query(const AnalyzerObj* analyzer) {
     return analyzer->temp_constraints_;
   }
+  static auto& ConditionalResults(AnalyzerObj* analyzer) { return analyzer->conditional_results_; }
   void AddPredicate(const PrimExpr& condition) {
     // Normalize against the incoming environment before exposing the new facts.
     for (const PrimExpr& fact : analyzer_->PreparePredicate(condition))
