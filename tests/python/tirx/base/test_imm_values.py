@@ -141,6 +141,32 @@ def test_min_max_floatimm_const_fold(dtype):
                 assert np.signbit(result.value) == np.signbit(expected.value)
 
 
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_narrow_float_zero_const_fold(dtype):
+    zero = tirx.const(0.0, dtype)
+    two = tirx.const(2.0, dtype)
+    negative_one = tirx.const(-1.0, dtype)
+    infinity = tirx.const(np.inf, dtype)
+    folded_mul = zero * two
+    folded_div = zero / two
+    folded_negative_zero = negative_one * zero
+    folded_negative_zero_div = zero / negative_one
+    folded_nan = zero * infinity
+
+    assert isinstance(folded_mul, tvm_tirx.ir.FloatImm)
+    assert folded_mul.value == 0.0
+    assert isinstance(folded_div, tvm_tirx.ir.FloatImm)
+    assert folded_div.value == 0.0
+    assert isinstance(folded_negative_zero, tvm_tirx.ir.FloatImm)
+    assert folded_negative_zero.value == 0.0
+    assert np.signbit(folded_negative_zero.value)
+    assert isinstance(folded_negative_zero_div, tvm_tirx.ir.FloatImm)
+    assert folded_negative_zero_div.value == 0.0
+    assert np.signbit(folded_negative_zero_div.value)
+    assert isinstance(folded_nan, tvm_tirx.ir.FloatImm)
+    assert math.isnan(folded_nan.value)
+
+
 def compare_float_value(value, expect, msg):
     if math.isfinite(value):
         assert np.abs(value - expect) < 1e-5, f"{value} vs {expect}, {msg}"
