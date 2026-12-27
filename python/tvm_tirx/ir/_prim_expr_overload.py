@@ -16,6 +16,7 @@
 # under the License.
 """Primitive-expression overloads for shared IR expressions."""
 
+import dis
 import sys
 import threading
 
@@ -255,15 +256,37 @@ class ExprOp:
 _TRACED_USER_SOURCE = threading.local()
 
 
-def _in_traced_user_code() -> bool:
-    """Whether the frame that called ``bool()`` is user code under a line trace."""
+def _traced_user_frame():
+    """The frame that called ``bool()``, if it is user code under a line trace, else None."""
     checks = getattr(_TRACED_USER_SOURCE, "stack", None)
     if not checks:
-        return False
+        return None
     frame = sys._getframe(1)  # pylint: disable=protected-access
     while frame is not None and frame.f_code.co_filename == __file__:
         frame = frame.f_back
-    return frame is not None and checks[-1](frame.f_code.co_filename)
+    if frame is not None and checks[-1](frame.f_code.co_filename):
+        return frame
+    return None
+
+
+def _is_truth_test(frame) -> bool:
+    """Whether the statement that ``frame`` runs asks for the truth of a comparison itself.
+
+    ``if``, ``while``, ``assert``, ``and``, ``or``, ``not`` and a chain ``a == b == c`` test
+    the value with a jump, ``UNARY_NOT`` or ``TO_BOOL``. Python 3.13 and later can do this
+    in ``COMPARE_OP``, which also compares the items of two sequences. A lookup such as
+    ``x in xs``, ``table[x]`` or ``xs.index(x)`` calls ``bool()`` from another instruction.
+    """
+    code, index = frame.f_code.co_code, frame.f_lasti
+    while dis.opname[code[index]] == "EXTENDED_ARG":
+        index += 2
+    return dis.opname[code[index]].startswith(
+        ("POP_JUMP", "JUMP_IF", "UNARY_NOT", "TO_BOOL", "COMPARE_OP")
+    )
+
+
+def _is_scalar_expr(value) -> bool:
+    return isinstance(value, EqualOp | NotEqualOp) or is_prim_expr(value)
 
 
 def _deferred_equal_as_bool(a, b, loc: Location, op: str = "==") -> bool:
@@ -273,18 +296,35 @@ def _deferred_equal_as_bool(a, b, loc: Location, op: str = "==") -> bool:
     dict lookups and "is it provably 1?" shortcuts in compiler code working. A
     traced program, however, runs its Python ``if`` once while it is built, so
     there ``if x == 0:`` on a symbolic ``x`` would silently take one branch for
-    every thread. In traced user code, a comparison against a literal must
-    therefore fold to a constant, and raises otherwise.
+    every thread. In the same way, the chain ``a == b == c`` keeps only one of its
+    two comparisons. In traced user code, a comparison against a literal, or one
+    whose truth a statement tests, must therefore fold to a constant, and raises
+    otherwise. Lookups among symbolic expressions keep using identity.
     """
+    frame = _traced_user_frame()
+    if frame is None:
+        return a.same_as(b)
     literal = int | float | IntImm | FloatImm
-    if (isinstance(a, literal) or isinstance(b, literal)) and _in_traced_user_code():
+    if isinstance(a, literal) or isinstance(b, literal):
+        needs_value = True
+    else:
+        needs_value = (
+            _is_scalar_expr(a)
+            and _is_scalar_expr(b)
+            and a.same_as(b) is not True
+            and _is_truth_test(frame)
+        )
+    if needs_value:
         folded = _prim_ffi_api._OpEQ(a, b, loc)  # type: ignore
         if isinstance(folded, IntImm):
             return bool(folded.value)
         raise ValueError(
             f"Cannot convert `{a} {op} {b}` to a Python bool: its value is only known at "
-            "runtime, but a Python `if` runs once while the program is traced. Use "
-            "`T.if_(...)` (or a select / predicate) to branch at runtime."
+            "runtime, but Python needs it once, while the program is traced. To branch at "
+            "runtime, use `T.if_(...)` (or a select / predicate). To combine comparisons, put "
+            "each in parentheses, `(a == 0) & (b == 0)`: `&` and `|` bind tighter than `==`, "
+            "so Python reads `a == 0 & b == 0` as the chain `a == (0 & b) == 0`. To ask for "
+            "the same expression object, use `a.same_as(b)`."
         )
     return a.same_as(b)
 
