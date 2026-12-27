@@ -24,7 +24,7 @@ import tvm_tirx.testing
 def test_cast():
     analyzer = tvm_tirx.sym.Analyzer()
     x = tvm_tirx.tirx.Var("x", "int8")
-    m = analyzer.modular_set((x * 3).astype("uint32"))
+    m = analyzer.modular_set((x * 3).astype("int32"))
     assert m.coeff == 3
     assert m.base == 0
     m = analyzer.modular_set((x * 3 + 1).astype("float32").astype("int32"))
@@ -307,6 +307,14 @@ def test_bitwise_and_large_mask(dtype, mask, expected_coeff, expected_base):
     m = analyzer.modular_set((x * 4 + 2) & tvm_tirx.tirx.const(mask, dtype))
     assert m.coeff == expected_coeff
     assert m.base == expected_base
+
+
+def test_wrapping_cast():
+    analyzer = tvm_tirx.sym.Analyzer()
+    x = tvm_tirx.tirx.Var("x", "int32")
+    # -11 as a uint32 is 2 ** 32 - 11, which is 1 modulo 4 but not modulo 12.
+    result = analyzer.modular_set((x * 12 + 1).astype("uint32"))
+    assert (result.coeff, result.base) == (4, 1)
 
 
 if __name__ == "__main__":

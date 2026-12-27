@@ -502,5 +502,13 @@ def test_estimate_region_accepts_external_analyzer():
     assert not analyzer.can_prove_equal(upper_without_analyzer[0].min_value, 0)
 
 
+def test_wrapping_cast():
+    analyzer = Analyzer()
+    x = tirx.Var("x", "int32")
+    # -8 .. 7 as a uint32 is not the interval between the casts of -8 and 7.
+    result = analyzer.int_set(x.astype("uint32"), {x: tvm_tirx.sym.IntervalSet(-8, 7)})
+    assert result.is_everything()
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()
