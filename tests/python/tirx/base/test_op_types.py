@@ -146,6 +146,18 @@ def test_cast_positional_and_keyword_result_type(ty):
         tirx.reinterpret("float32", value)
 
 
+@pytest.mark.parametrize("ty", ["float32", tvm_tirx.ir.PrimType("float32")])
+def test_reinterpret_positional_and_keyword_result_type(ty):
+    from tvm_tirx.script import tirx as T
+
+    value = tirx.Var("x", ty="int32")
+    positional = T.reinterpret(value, ty)
+    assert positional.ty == tvm_tirx.ir.PrimType("float32")
+    tvm_tirx.ir.assert_structural_equal(positional, T.reinterpret(value, ty=ty))
+    with pytest.raises(TypeError):
+        T.reinterpret(value)
+
+
 def test_tir_op_isnullptr():
     x = tirx.Var("x", ty="int32")
     expr = tirx.isnullptr(x)
