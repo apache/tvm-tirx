@@ -34,7 +34,7 @@ import tvm_tirx
 from tvm_tirx import ir as _ir
 from tvm_tirx import tirx as _tir
 from tvm_tirx.ir import IntImm, is_prim_expr
-from tvm_tirx.ir.type import _PrimTypeArrayAnnotation
+from tvm_tirx.ir.type import _object_class_to_type, _PrimTypeArrayAnnotation
 from tvm_tirx.script.ir_builder import _ffi_api as _shared_ffi_api
 from tvm_tirx.script.ir_builder import base as _base
 from tvm_tirx.script.ir_builder import frame as _shared_frame
@@ -130,6 +130,7 @@ def arg_(name: str, annotation: Any, *, loc: _Loc = None) -> _ir.Var:
     """Implements :func:`tvm_tirx.script.ir_builder.parser_protocol.arg_`."""
     if getattr(annotation, "__tvm_optional_annotation__", None) is not None:
         raise TypeError("T.Optional is only supported by @T.jit")
+    annotation = _object_class_to_type(annotation)
     if callable(annotation) and not isinstance(annotation, _ir.Expr | _ir.Type):
         annotation = annotation()
     if isinstance(annotation, _ir.Type):
@@ -144,7 +145,7 @@ def func_name_(name: str) -> None:
 
 def func_ret_type_(annotation: Any, *, loc: _Loc = None) -> None:
     """Implements :func:`tvm_tirx.script.ir_builder.parser_protocol.func_ret_type_`."""
-    annotation = _base._return_annotation(annotation)
+    annotation = _object_class_to_type(_base._return_annotation(annotation))
     if callable(annotation) and not isinstance(annotation, _ir.Expr | _ir.Type):
         annotation = annotation()
     if isinstance(annotation, _ir.Expr):

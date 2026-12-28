@@ -545,15 +545,8 @@ void TVMFFIABIBuilder::DecodeParam(int param_index) {
                     {v_packed_args_, IntImm::Int32(param_index), IntImm::Int32(kTVMFFIAnyValue)})));
     var_defs_.emplace(param.get(), VarDefInfo{param, param_path});
     return;
-  } else if (param->ty.as<ObjectTypeObj>()) {
-    // Generic ffi.Object accepts every concrete object tag, but never null.
-    // Keep this check active even when optional assertions are disabled.
-    init_nest_.push_back(If(
-        type_index.as_or_throw<PrimExpr>() < IntImm::Int32(kTVMFFIStaticObjectBegin),
-        SeqStmt({Evaluate(Call(PrimType::Void(), call_extern_op(),
-                               {StringImm("TVMFFIErrorSetRaisedFromCStr"), StringImm("TypeError"),
-                                StringImm("Expected non-null ffi.Object")})),
-                 Evaluate(Call(PrimType::Void(), throw_last_error_op(), {}))})));
+  } else if (const auto* object = param->ty.as<ObjectTypeObj>()) {
+    init_nest_.push_back(CheckObjectType(type_index.as_or_throw<PrimExpr>(), object));
     Expr value =
         Call(param->ty, abi_field_get_op(),
              {v_packed_args_, IntImm::Int32(param_index), IntImm::Int32(kTVMFFIAnyUnionValue)});

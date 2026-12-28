@@ -353,6 +353,12 @@ const Op& drop_any_slot_op() {
   return op;
 }
 
+// Test a runtime type index against a registered object class.
+const Op& is_object_instance_op() {
+  static const Op& op = Op::Get("tirx.is_object_instance");
+  return op;
+}
+
 // Store an owned copy of a borrowed Any.
 const Op& retain_any_slot_op() {
   static const Op& op = Op::Get("tirx.retain_any_slot");
@@ -365,6 +371,12 @@ TVM_FFI_STATIC_INIT_BLOCK() {
                  sig::arg<IntExpr>("index", "In-bounds element index of an empty slot."),
                  sig::arg("value", "Borrowed Any value or string literal to retain."))
       .set_attr(tvm::op_attr::kFixedReturnType, PrimType::Int(32))
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque)
+      .expose();
+  OpDef("tirx.is_object_instance")
+      .signature(sig::arg<StringImm>("expected_type_key", "Type key of the expected object class."),
+                 sig::arg<IntExpr>("type_index", "Runtime type index to test."))
+      .set_attr(tvm::op_attr::kFixedReturnType, PrimType::Bool())
       .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque)
       .expose();
   for (const char* name : {"tirx.alloc_object_frame", "tirx.alloc_any_frame"}) {

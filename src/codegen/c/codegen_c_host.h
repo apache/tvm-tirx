@@ -113,6 +113,8 @@ class CodeGenCHost : public CodeGenC {
     std::string initializer;
   };
   std::unordered_map<std::string, PackedGlobalNames> packed_globals_;
+  // Cached type table entries of the object classes tested by is_object_instance.
+  std::unordered_map<std::string, PackedGlobalNames> object_types_;
   /* \brief names of the functions declared in this module */
   ffi::Array<ffi::String> function_names_;
   /*! \brief whether to emit asserts in the resulting C code */
@@ -124,6 +126,7 @@ class CodeGenCHost : public CodeGenC {
 
   std::string PrintGetFuncFromBackend(const std::string& func_name);
   void PrintCallPacked(const CallObj* op, std::ostream& os);
+  void PrintIsObjectInstance(const CallObj* op, std::ostream& os);
   /*!
    * \brief Print min/max, propagating floating-point NaNs and selecting rhs on ties.
    * Forces the operands to be in SSA form.
