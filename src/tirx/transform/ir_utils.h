@@ -105,8 +105,9 @@ inline PrimType APIType(const PrimType& t) {
  */
 Stmt ConvertSSA(Stmt stmt);
 
-/*! \brief Give each occurrence of a statement in this tree a distinct identity. */
-Stmt MakeStmtUnique(Stmt stmt);
+/*! \brief Give each statement occurrence a distinct identity. Copy even the first
+ * occurrence when inserting a tree that can also occur outside this subtree. */
+Stmt MakeStmtUnique(Stmt stmt, bool copy_all = false);
 
 }  // namespace tirx
 }  // namespace tvm

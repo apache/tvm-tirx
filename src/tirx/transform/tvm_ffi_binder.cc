@@ -1017,16 +1017,17 @@ void TVMFFIABIBuilder::BindDevice(const Var& handle, int param_index, const std:
              device_id_path, true);
 }
 
-static Function FreshBody(Function func, size_t nargs) {
+static Function FreshBody(Function func, size_t nargs, const ffi::Array<Expr>& captures = {}) {
   TVM_FFI_CHECK(IsVoidType(func->ret_type), TypeError) << "Dispatch requires a void specialization";
-  TVM_FFI_CHECK_EQ(func->params.size(), nargs, TypeError)
+  TVM_FFI_CHECK_EQ(func->params.size(), nargs + captures.size(), TypeError)
       << "Wrong number of arguments to specialization";
   ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(func->body, [](const ReturnObj*) {
     TVM_FFI_THROW(ValueError) << "A dispatched body cannot return from the enclosing function";
     return ffi::WalkResult::Advance();
   });
   // A cached specialization can occur more than once, including in sibling branches.
-  return RenewDef(std::move(func));
+  return captures.empty() ? RenewDef(std::move(func))
+                          : BindTrailingParams(std::move(func), captures);
 }
 
 ffi::Array<Stmt> TVMFFIABIBuilder::BindInputs(ffi::String name, const ffi::Array<Var>& params,
@@ -1067,11 +1068,13 @@ ffi::Array<Stmt> TVMFFIABIBuilder::BindInputs(ffi::String name, const ffi::Array
   return body;
 }
 
-SeqStmt TVMFFIABIBuilder::BindSpecialization(Function func, const ffi::Array<Expr>& args) {
-  func = FreshBody(std::move(func), args.size());
+SeqStmt TVMFFIABIBuilder::BindSpecialization(Function func, const ffi::Array<Expr>& args,
+                                             const ffi::Array<Expr>& captures) {
+  func = FreshBody(std::move(func), args.size(), captures);
   auto name = func->GetAttr(tvm::attr::kGlobalSymbol).value_or("specialization");
   auto body = BindInputs(name, func->params, args);
-  body.push_back(func->body);
+  // RenewDef can leave parameter-independent statements shared with the cached body.
+  body.push_back(MakeStmtUnique(func->body, /*copy_all=*/true));
   return SeqStmt(std::move(body));
 }
 

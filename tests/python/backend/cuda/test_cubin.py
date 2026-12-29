@@ -16,6 +16,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from __future__ import annotations
+
 import ctypes
 import os
 import re
@@ -139,6 +141,39 @@ def test_scoped_stream_operands():
             T.cuda.wait_event(1)
     with pytest.raises(ValueError, match="stream="):
         T.cuda.wait_event(T.cuda.default_stream())
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_dispatch_stream_binding(warm):
+    """Scoped and standalone calls can share a template in either construction order."""
+
+    @T.jit
+    def ping(*, threads: T.constexpr):
+        T.cuda.launch("ping", 1, threads)
+
+    if warm:
+        ping.specialize(threads=32)
+
+    @T.function
+    def scoped(a: T.handle, b: T.handle):
+        with T.cuda.stream(a):
+            ping(threads=32)
+            with T.cuda.stream(b):
+                ping(threads=32)
+            ping(threads=32)
+        ping(threads=32)
+        ping(threads=32)
+
+    @T.function
+    def explicit(a: T.handle, b: T.handle):
+        T.cuda.launch("ping", 1, 32, stream=a)
+        T.cuda.launch("ping", 1, 32, stream=b)
+        T.cuda.launch("ping", 1, 32, stream=a)
+        T.cuda.launch("ping", 1, 32)
+        T.cuda.launch("ping", 1, 32)
+
+    tvm_tirx.ir.assert_structural_equal(scoped.body, explicit.body, map_free_vars=True)
+    assert not ping.specialize(threads=32).params
 
 
 def test_launch_tensor_args():
@@ -307,6 +342,17 @@ def test_cubin_diagnostics():
         T.cuda.launch("copy", 1, 32, (tmp.data, x.data), stream=s)
 
     workspace = tvm_tirx.IRModule.from_expr(cross_stream).with_attr("cuda.cubin", image)
+    with pytest.raises(ValueError, match="single stream"):
+        tvm_tirx.compile(workspace, target=host)
+
+    @T.function
+    def different_streams(k: T.int32, a: T.handle, b: T.handle):
+        tmp = T.alloc_tensor(ty_args=[T.Tensor((32,), T.int32)])
+        with T.dispatch(k, [0, 1]) as index:
+            with T.cuda.stream((a, b)[index]):
+                T.cuda.launch("fill", 1, 32, (tmp,))
+
+    workspace = tvm_tirx.IRModule.from_expr(different_streams).with_attr("cuda.cubin", image)
     with pytest.raises(ValueError, match="single stream"):
         tvm_tirx.compile(workspace, target=host)
 
@@ -1433,35 +1479,132 @@ def test_checked_cuda_call_recovery(host, cubin):
 @pytest.mark.gpu
 @pytest.mark.skipif(sys.platform != "linux" or not env.has_cuda(), reason="requires Linux and CUDA")
 @pytest.mark.parametrize("host", ["c", "llvm"])
+def test_standalone_dispatch(host, tmp_path):
+    """Export the inferred entry and run the selected workspace pipeline after reload."""
+
+    @T.jit
+    def pipeline(x: T.Tensor((N,), DT), *, N: T.constexpr, DT: T.constexpr):  # noqa: F821
+        tmp = T.alloc_tensor(ty_args=[T.Tensor((N,), DT)])
+        with T.device_entry(launch=T.cuda.LaunchConfig(grid=N // 32, block=32)):
+            i = T.cuda.block_idx("x") * 32 + T.cuda.thread_idx("x")
+            tmp[i] = x[i] + T.Cast(DT, 1)
+        with T.device_entry(launch=T.cuda.LaunchConfig(grid=N // 32, block=32)):
+            j = T.cuda.block_idx("x") * 32 + T.cuda.thread_idx("x")
+            x[j] = tmp[j] * T.Cast(DT, 2)
+
+    entry = pipeline.dispatch(DT=[T.float32, T.int32], N=[32, 64])
+    mod = tvm_tirx.IRModule.from_expr(entry).with_attr("cuda.standalone", True)
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
+    exe = tvm_tirx.compile(mod, target=target)
+    assert not exe.mod.imports
+    path = tmp_path / "pipeline.so"
+    exe.export_library(path)
+    lib = tvm_ffi.load_module(path, keep_module_alive=False)
+    dev = tvm_tirx.cuda(0)
+    run = lib["pipeline"]
+    for dtype in ("float32", "int32"):
+        with pytest.raises(ValueError, match="Unsupported dispatch"):
+            run(tvm_tirx.runtime.empty((48,), dtype, dev))
+        for n in (32, 64):
+            values = np.arange(n, dtype=dtype)
+            x = tvm_tirx.runtime.tensor(values, dev)
+            run(x)
+            np.testing.assert_array_equal(x.numpy(), (values + 1) * 2)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(sys.platform != "linux" or not env.has_cuda(), reason="requires Linux and CUDA")
+@pytest.mark.parametrize("host", ["c", "llvm"])
+def test_dispatch_shared_workspace(host):
+    """One temporary and one pair of kernels serve both launch geometries."""
+
+    @T.function
+    def select(x: T.Tensor((96,), T.int32), blocks: T.int32, stream: T.handle):
+        tmp = T.alloc_tensor(ty_args=[T.Tensor((96,), T.int32)])
+        with T.cuda.stream(stream):
+            with T.dispatch(blocks, [2, 3]) as grid:
+                with T.device_entry(launch=T.cuda.LaunchConfig(grid=grid, block=32)):
+                    i = T.cuda.block_idx("x") * 32 + T.cuda.thread_idx("x")
+                    tmp[i] = x[i] + 1
+                with T.device_entry(launch=T.cuda.LaunchConfig(grid=grid, block=32)):
+                    j = T.cuda.block_idx("x") * 32 + T.cuda.thread_idx("x")
+                    x[j] = tmp[j] * 2
+
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
+    mod = tvm_tirx.IRModule.from_expr(select).with_attr("cuda.standalone", True)
+    tr = tvm_tirx.tirx.transform
+    split = tvm_tirx.ir.transform.Sequential(
+        [tr.BindTarget(target), tr.TileDispatch(), tr.LowerTensorLayouts(), tr.SplitHostDevice()]
+    )(mod)
+    assert sum(f.attrs.get("calling_conv") == 2 for f in split.functions.values()) == 2
+    run = tvm_tirx.compile(mod, target=target)["select"]
+    dev = tvm_tirx.cuda(0)
+    stream = dev.create_raw_stream()
+    try:
+        values = np.arange(96, dtype="int32")
+        x = tvm_tirx.runtime.tensor(values, dev)
+        with pytest.raises(ValueError, match="Unsupported dispatch"):
+            run(x, 4, ctypes.c_void_p(stream))
+        for grid in [2, 3]:
+            run(x, grid, ctypes.c_void_p(stream))
+            dev.sync(stream)
+            values[: grid * 32] = (values[: grid * 32] + 1) * 2
+            np.testing.assert_array_equal(x.numpy(), values)
+    finally:
+        dev.free_raw_stream(stream)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(sys.platform != "linux" or not env.has_cuda(), reason="requires Linux and CUDA")
+@pytest.mark.parametrize("host", ["c", "llvm"])
 def test_mixed_dispatch(host, cubin):
-    """Use a prebuilt launch and a generated kernel in a selected typed body."""
+    """Call one cached specialization on two streams with a caller-owned event."""
+    from cuda.bindings import driver
+
+    add = T.cuda.kernel("ops.add_one", args=("handle", "handle", "int32"))
 
     @T.jit
     def update(x: T.Tensor((32,), T.float32), stream: T.handle, *, scale: T.constexpr):
-        T.cuda.launch("ops.add_one", 1, 32, (x, x, 32), stream=stream)
-        with T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32, stream=stream)):
+        tmp = T.alloc_tensor(ty_args=[T.Tensor((32,), T.float32)])
+        # Both launches must use the same stream, even after parameter binding.
+        T.cuda.launch(add, 1, 32, (x, tmp, 32), stream=stream)
+        with T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32)):
             i = T.cuda.thread_idx("x")
-            x[i] = x[i] * T.float32(scale)
+            x[i] = tmp[i] * T.float32(scale)
+
+    update.specialize(scale=2)
 
     @T.function
-    def run(x: T.TensorView, stream: T.handle, factor: T.int32):
-        with T.dispatch(factor, [2, 3]) as scale:
-            update(x, stream, scale=scale)
+    def run(x: T.TensorView, a: T.handle, b: T.handle, ready: T.handle, factor: T.int32):
+        with T.cuda.stream(a):
+            with T.dispatch(factor, [2, 3]) as scale:
+                update(x, a, scale=scale)
+            T.cuda.record_event(ready)
+        with T.cuda.stream(b):
+            T.cuda.wait_event(ready)
+            update(x, b, scale=2)
 
     target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
     mod = tvm_tirx.IRModule.from_expr(run).with_attr("cuda.cubin", {"ops": cubin})
     exe = tvm_tirx.compile(mod, target=target)
     dev = tvm_tirx.cuda(0)
-    stream = dev.create_raw_stream()
+    values = np.arange(32, dtype="float32")
+    x = tvm_tirx.runtime.tensor(values, dev)
+    a, b = dev.create_raw_stream(), dev.create_raw_stream()
     try:
-        a = np.arange(32, dtype="float32")
-        x = tvm_tirx.runtime.tensor(a, dev)
-        with pytest.raises(ValueError, match="Unsupported dispatch"):
-            exe["run"](x, ctypes.c_void_p(stream), 4)
-        for scale in [2, 3]:
-            exe["run"](x, ctypes.c_void_p(stream), scale)
-            dev.sync(stream)
-            a = (a + 1) * scale
-            np.testing.assert_array_equal(x.numpy(), a)
+        status, event = driver.cuEventCreate(0)
+        assert int(status) == 0
+        try:
+            args = x, ctypes.c_void_p(a), ctypes.c_void_p(b), ctypes.c_void_p(int(event))
+            with pytest.raises(ValueError, match="Unsupported dispatch"):
+                exe["run"](*args, 4)
+            for scale in [2, 3]:
+                exe["run"](*args, scale)
+                dev.sync(b)
+                values = ((values + 1) * scale + 1) * 2
+                np.testing.assert_array_equal(x.numpy(), values)
+        finally:
+            driver.cuEventDestroy(event)
     finally:
-        dev.free_raw_stream(stream)
+        dev.free_raw_stream(a)
+        dev.free_raw_stream(b)

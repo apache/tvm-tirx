@@ -17,8 +17,6 @@
 """Validation and operand packing for the generated CUDA configuration API."""
 
 import math
-from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import fields, replace
 from numbers import Integral, Real
 
@@ -204,21 +202,14 @@ class Config:
         return replace(self, **updates)
 
 
-_current_stream = ContextVar("cuda_launch_stream", default=None)
-
-
-@contextmanager
 def stream(handle):
     """Supply the default stream operand while building CUDA launch sites."""
     from tvm_tirx import ir
+    from tvm_tirx.tirx.script.ir_builder.ir import _use_launch_stream
 
     if not isinstance(handle, ir.Expr) or not isinstance(handle.ty, ir.PtrType):
         raise TypeError("T.cuda.stream expects a stream handle")
-    token = _current_stream.set(handle)
-    try:
-        yield
-    finally:
-        _current_stream.reset(token)
+    return _use_launch_stream(handle)
 
 
 def pack_launch(config):
@@ -226,12 +217,13 @@ def pack_launch(config):
     if getattr(config, "_config_type", None) != "LaunchConfig":
         raise TypeError("launch must be a CUDA LaunchConfig")
     from tvm_tirx.script.ir_builder.stmt import _as_expr
+    from tvm_tirx.tirx.script.ir_builder.ir import _launch_stream
 
     names, values = [], []
     for spec in LAUNCH_FIELDS:
         value = getattr(config, spec.name)
         if spec.name == "stream" and value is None:
-            value = _current_stream.get()
+            value = _launch_stream.get()
         if value is None:
             continue
         if spec.kind == "dim3":

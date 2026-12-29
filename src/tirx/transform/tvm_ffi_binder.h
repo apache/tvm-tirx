@@ -137,7 +137,8 @@ class TVMFFIABIBuilder {
                        const ffi::Array<int64_t>& dispatch_keys = {});
 
   /*! \brief Instantiate a void specialization with already decoded descriptors and scalars. */
-  static SeqStmt BindSpecialization(Function func, const ffi::Array<Expr>& args);
+  static SeqStmt BindSpecialization(Function func, const ffi::Array<Expr>& args,
+                                    const ffi::Array<Expr>& captures);
 
   /*! \brief Bind a compact signature shared by a finite set of static shapes. */
   static ffi::Optional<ffi::Tuple<SeqStmt, ffi::Array<PrimExpr>, ffi::Array<SeqStmt>>> TryBindGroup(

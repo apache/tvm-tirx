@@ -155,11 +155,10 @@ runtime = _Runtime(runtime_call, "cuda")
 
 def _event_stream(event, value):
     from tvm_tirx import ir
-
-    from ..launch._impl import _current_stream
+    from tvm_tirx.tirx.script.ir_builder.ir import _launch_stream
 
     if value is None:
-        value = _current_stream.get()
+        value = _launch_stream.get()
     if value is None:
         raise ValueError("Supply stream= or use a T.cuda.stream scope for this event")
     for name, handle in (("event", event), ("stream", value)):

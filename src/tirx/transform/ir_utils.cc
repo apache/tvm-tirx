@@ -301,11 +301,11 @@ Stmt ConvertSSA(Stmt stmt) {
   return ffi::make_object<IRConvertSSA>()->Mutate(stmt, InplaceMode::kAllow).ValueOrUnchanged(stmt);
 }
 
-Stmt MakeStmtUnique(Stmt stmt) {
+Stmt MakeStmtUnique(Stmt stmt, bool copy_all) {
   std::unordered_set<const StmtObj*> seen;
   auto visit = [&](const Stmt& node, ffi::StructuralMutatorObj* mutator) -> ffi::Any {
     // Visit every occurrence. Copying a shared parent alone would leave its children shared.
-    bool repeated = !seen.insert(node.get()).second;
+    bool repeated = copy_all || !seen.insert(node.get()).second;
     auto result = mutator->DefaultMutateExpected(node, InplaceMode::kDisallow).value();
     if (!repeated || !result.UnchangedOrSameAs(node)) return result;
     static const ffi::reflection::TypeAttrColumn shallow_copy(ffi::type_attr::kShallowCopy);

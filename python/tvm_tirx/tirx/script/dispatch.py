@@ -188,11 +188,11 @@ def _emit_choices(keys, rows, body):
     emit_range(0, len(groups))
 
 
-def emit_specialization(func, args):
+def emit_specialization(func, args, captures=()):
     """Freshen a template and bind its inputs in the selected branch."""
     if not IRBuilder.is_in_scope():
         raise TypeError("Call a JIT template inside a host function or use .specialize()")
-    if len(args) != len(func.params):
+    if len(args) + len(captures) != len(func.params):
         raise TypeError("Wrong number of runtime arguments to specialization")
     values = []
     for param, arg in zip(func.params, args):
@@ -205,7 +205,7 @@ def emit_specialization(func, args):
                 arg = param.ty(arg)
             values.append(arg)
     _check_attributes(func, values)
-    T.emit_(_ffi_api.BindSpecialization(func, values))
+    T.emit_(_ffi_api.BindSpecialization(func, values, captures))
 
 
 def _check_attributes(func, values):
