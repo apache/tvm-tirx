@@ -33,6 +33,62 @@ from tvm_tirx.testing import env
 
 
 @pytest.mark.skipif(not env.has_llvm(), reason="need llvm")
+@pytest.mark.parametrize("dtype", ["float6_e2m3fn", "float6_e3m2fn", "float4_e2m1fn"])
+@pytest.mark.parametrize("use", ["store", "select_true", "select_false"])
+def test_llvm_unsupported_float_literal(dtype, use):
+    @T.function
+    def main(choose: T.bool, A: T.Tensor((1,), dtype), B: T.Tensor((1,), dtype)):
+        if T.constexpr(use == "store"):
+            B[0] = tvm_tirx.tirx.const(1.0, dtype)
+        elif T.constexpr(use == "select_true"):
+            B[0] = T.Select(choose, tvm_tirx.tirx.const(1.0, dtype), A[0])
+        else:
+            B[0] = T.Select(choose, A[0], tvm_tirx.tirx.const(1.0, dtype))
+
+    tvm_tirx.tirx.analysis.check_well_formed(main, assert_mode=True)
+    tvm_tirx.ir.assert_structural_equal(
+        main, tvm_tirx.script.from_source(main.script(), extra_vars={"T": T})
+    )
+    with tvm_tirx.ir.transform.PassContext(opt_level=0):
+        with pytest.raises(
+            TypeError,
+            match=rf"LLVM codegen does not support floating-point literals of type T\.{dtype}",
+        ):
+            tvm_tirx.compile(main, target={"kind": "llvm", "opt-level": 0})
+
+
+@pytest.mark.skipif(not env.has_llvm(), reason="need llvm")
+@pytest.mark.parametrize("dtype", ["float6_e2m3fn", "float6_e3m2fn", "float4_e2m1fn"])
+def test_llvm_low_precision_select_loads(dtype):
+    # Integer-backed low-precision loads remain valid Select operands.
+    @T.function
+    def main(
+        choose: T.bool,
+        A: T.Tensor((1,), dtype),
+        B: T.Tensor((1,), dtype),
+        C: T.Tensor((1,), dtype),
+    ):
+        C[0] = T.Select(choose, A[0], B[0])
+
+    tvm_tirx.compile(main, target={"kind": "llvm", "opt-level": 0})
+
+
+@pytest.mark.skipif(not env.has_llvm(), reason="need llvm")
+@pytest.mark.parametrize("dtype", ["float16", "float32", "float64"])
+def test_llvm_float_literal_select(dtype):
+    @T.function
+    def main(choose: T.bool, A: T.Tensor((1,), dtype), B: T.Tensor((1,), dtype)):
+        B[0] = T.Select(choose, tvm_tirx.tirx.const(1.0, dtype), A[0])
+
+    compiled = tvm_tirx.compile(main, target="llvm")
+    source = tvm_tirx.runtime.tensor(np.array([2.0], dtype=dtype))
+    output = tvm_tirx.runtime.empty((1,), dtype)
+    for choose in (True, False):
+        compiled(choose, source, output)
+        np.testing.assert_array_equal(output.numpy(), [1.0 if choose else 2.0])
+
+
+@pytest.mark.skipif(not env.has_llvm(), reason="need llvm")
 def test_bool_comparisons():
     @T.function
     def compare(A: T.Tensor((4,), "bool"), B: T.Tensor((4,), "bool"), C: T.Tensor((6, 4), "bool")):

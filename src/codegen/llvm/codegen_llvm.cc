@@ -1571,8 +1571,13 @@ llvm::Value* CodeGenLLVM::Dispatch_(const IntImmObj* op) {
 }
 
 llvm::Value* CodeGenLLVM::Dispatch_(const FloatImmObj* op) {
-  return llvm::ConstantFP::get(DTypeToLLVMType(PrimType(op->ty.as_or_throw<PrimType>()->dtype)),
-                               op->value);
+  PrimType dtype = op->ty.as_or_throw<PrimType>();
+  llvm::Type* llvm_type = DTypeToLLVMType(dtype);
+  // Low-precision storage types may map to integers, which ConstantFP cannot accept.
+  TVM_FFI_CHECK(llvm_type != nullptr && llvm_type->isFloatingPointTy(), TypeError)
+      << "LLVM codegen does not support floating-point literals of type " << dtype
+      << "; legalize them before code generation.";
+  return llvm::ConstantFP::get(llvm_type, op->value);
 }
 
 llvm::Value* CodeGenLLVM::Dispatch_(const StringImmObj* op) { return GetConstString(op->value); }
