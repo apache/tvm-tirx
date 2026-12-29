@@ -741,6 +741,17 @@ def test_ptx_trace_time_errors():
             T.device_entry()
             T.ptx.ld.global_.b32(out[0], T.float32(0))
 
+    # The form without a missing modifier comes first and names the rejected operand.
+    with pytest.raises(
+        ValueError,
+        match=r"rejected it as:\n  st: operand 'addr' must be .*, got uint32.*\n  st_vec: missing",
+    ):
+
+        @T.function
+        def swapped_operands(A: T.Tensor((1,), "uint32"), value: T.uint32):
+            T.device_entry()
+            T.ptx.st.global_.b32(value, A.ptr_to([0]))
+
 
 def test_ptx_destination_errors():
     """A destination is a register the caller declared: it must be a writable lvalue."""
