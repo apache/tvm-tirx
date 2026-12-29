@@ -129,6 +129,18 @@ def cast(value, dtype=None, *, ty=None, loc: Location = UNKNOWN_LOC):
     return _prim_ffi_api._cast(value, ty, loc)  # type: ignore[attr-defined]
 
 
+_reinterpret_raw = _make_op_api(_ir.Op.get("tirx.reinterpret"), __name__)
+
+
+def reinterpret(value, ty, *, loc: Location = UNKNOWN_LOC):
+    """Reinterpret the bits of an expression as the requested type.
+
+    The result type may be passed positionally, as in ``cast(value, dtype)``,
+    or as ``reinterpret(value, ty=ty)``. The source location is keyword-only.
+    """
+    return _reinterpret_raw(value, ty=ty, loc=loc)
+
+
 def Let(  # pylint: disable=invalid-name
     expr: Expr,
     where: dict[Var, Expr],  # pylint: disable=redefined-outer-name
@@ -872,6 +884,7 @@ __all__ = [
     "ptr_byte_offset",
     "ramp",
     "register_script_namespace",
+    "reinterpret",
     "rsqrt",
     "select",
     "shift_left",
