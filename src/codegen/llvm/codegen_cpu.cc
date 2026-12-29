@@ -934,7 +934,12 @@ llvm::Value* CodeGenCPU::RuntimeTVMFFIErrorSetRaisedFromCStrParts() {
   if (f_tvm_ffi_set_raised_from_c_str_parts_ != nullptr) {
     return f_tvm_ffi_set_raised_from_c_str_parts_;
   }
-  // fallback: create external linkage
+  // An explicit call_extern may precede the first assertion in this module.
+  // Creating a second declaration would give the external symbol a numeric suffix.
+  if (auto* existing = module_->getFunction("TVMFFIErrorSetRaisedFromCStrParts")) {
+    f_tvm_ffi_set_raised_from_c_str_parts_ = existing;
+    return existing;
+  }
   f_tvm_ffi_set_raised_from_c_str_parts_ = llvm::Function::Create(
       ftype_tvm_ffi_error_set_raised_from_c_str_parts_, llvm::Function::ExternalLinkage,
       "TVMFFIErrorSetRaisedFromCStrParts", module_.get());

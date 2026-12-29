@@ -53,6 +53,94 @@ def _wrapper():
     return wrapper
 
 
+def test_checked_cuda_dot_syntax():
+    @T.function
+    def dot(ptr: T.handle) -> T.int32:
+        T.cuda.driver.cuInit(0)
+        T.cuda.runtime.cudaGetLastError()
+        T.cuda.driver.cuCtxGetCurrent(ptr)
+        device = T.cuda.driver.cuDeviceGet(0)
+        T.cuda.runtime.cudaSetDevice(device)
+        return T.cuda.runtime.cudaGetDevice(out="int32")
+
+    @T.function
+    def named(ptr: T.handle) -> T.int32:
+        T.cuda.driver("cuInit", 0)
+        T.cuda.runtime("cudaGetLastError")
+        T.cuda.driver("cuCtxGetCurrent", ptr)
+        device = T.cuda.driver("cuDeviceGet", 0, out="int32")
+        T.cuda.runtime("cudaSetDevice", device)
+        return T.cuda.runtime("cudaGetDevice", out="int32")
+
+    tvm_tirx.ir.assert_structural_equal(dot.body, named.body, map_free_vars=True)
+    with pytest.raises(TypeError, match="cuInit expects"):
+        T.cuda.driver.cuInit()
+    with pytest.raises(TypeError, match="output pointer"):
+        T.cuda.runtime.cudaGetDevice(1)
+    with pytest.raises(TypeError, match=r"cudaGetDevice.*handle"):
+        T.cuda.runtime.cudaGetDevice(out="handle")
+    with pytest.raises(AttributeError):
+        T.cuda.driver.raw
+
+
+def test_kernel_signature():
+    entry = T.cuda.kernel("ops.run", args=("handle", "int32"))
+    x = T.Var("x", T.Tensor((32,), T.float32))
+    a = T.cuda.launch(entry, 1, 32, (x, 32))
+    b = T.cuda.launch("ops.run", 1, 32, (x.data, 32))
+    tvm_tirx.ir.assert_structural_equal(a, b)
+    with pytest.raises(TypeError, match=r"ops\.run argument 2 expects int32, got int64"):
+        T.cuda.launch(entry, 1, 32, (x, T.int64(32)))
+    with pytest.raises(TypeError, match=r"ops\.run argument 1 expects handle"):
+        T.cuda.launch(entry, 1, 32, (32, 32))
+    with pytest.raises(TypeError, match=r"ops\.run expects 2"):
+        T.cuda.launch(entry, 1, 32, (x,))
+    with pytest.raises(TypeError, match="ABI"):
+        T.cuda.kernel("run", args=("int4",))
+    T.cuda.launch(T.cuda.kernel("other.run", args=()), 1, 1)
+
+
+def test_scoped_stream_operands():
+    config = T.cuda.LaunchConfig(grid=1, block=32)
+
+    @T.function
+    def scoped(x: T.Tensor((32,), T.int32), a: T.handle, b: T.handle, event: T.handle):
+        with T.cuda.stream(a):
+            T.cuda.launch("ping", 1, 1)
+            T.cuda.record_event(event)
+            with T.cuda.stream(b):
+                T.cuda.wait_event(event)
+                T.cuda.launch("ping", 1, 1, stream=T.cuda.default_stream())
+            with T.device_entry(launch=config):
+                i = T.cuda.thread_idx("x")
+                x[i] = 0
+        T.cuda.launch("ping", 1, 1)
+
+    @T.function
+    def explicit(x: T.Tensor((32,), T.int32), a: T.handle, b: T.handle, event: T.handle):
+        T.cuda.launch("ping", 1, 1, stream=a)
+        T.cuda.driver("cuEventRecord", event, a)
+        T.cuda.driver("cuStreamWaitEvent", b, event, 0)
+        T.cuda.launch("ping", 1, 1, stream=T.cuda.default_stream())
+        with T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32, stream=a)):
+            i = T.cuda.thread_idx("x")
+            x[i] = 0
+        T.cuda.launch("ping", 1, 1)
+
+    tvm_tirx.ir.assert_structural_equal(scoped.body, explicit.body, map_free_vars=True)
+    assert config.stream is None
+    with pytest.raises(TypeError, match="stream handle"):
+        with T.cuda.stream(1):
+            pass
+    with pytest.raises(ValueError, match="stream="):
+        T.cuda.record_event(T.cuda.default_stream())
+    with pytest.raises(TypeError, match="event handle"):
+        with T.cuda.stream(T.cuda.default_stream()):
+            T.cuda.wait_event(1)
+    with pytest.raises(ValueError, match="stream="):
+        T.cuda.wait_event(T.cuda.default_stream())
+
+
 def test_launch_tensor_args():
     """Compact tensors and explicit pointers use the same kernel call IR."""
     n = T.dynamic("n")
@@ -213,14 +301,24 @@ def test_cubin_diagnostics():
         tvm_tirx.compile(bound.with_attr("external_mods", [imported]), target=host)
 
     @T.function
-    def requires_workspace(x: T.Tensor((32,), T.int32)):
+    def cross_stream(x: T.Tensor((32,), T.int32), s: T.handle):
         tmp = T.alloc_tensor(ty_args=[T.Tensor((32,), T.int32)])
         T.cuda.launch("copy", 1, 32, (x.data, tmp.data))
-        T.cuda.launch("copy", 1, 32, (tmp.data, x.data))
+        T.cuda.launch("copy", 1, 32, (tmp.data, x.data), stream=s)
 
-    workspace = tvm_tirx.IRModule.from_expr(requires_workspace).with_attr("cuda.cubin", image)
-    with pytest.raises(ValueError, match="preallocated tensor"):
+    workspace = tvm_tirx.IRModule.from_expr(cross_stream).with_attr("cuda.cubin", image)
+    with pytest.raises(ValueError, match="single stream"):
         tvm_tirx.compile(workspace, target=host)
+
+    @T.function
+    def escape(x: T.Tensor((32,), T.int32)):
+        tmp = T.alloc_tensor(ty_args=[T.Tensor((32,), T.int32)])
+        T.evaluate(T.call_extern("save_pointer", tmp.data, ty="int32"))
+        T.cuda.launch("copy", 1, 32, (x, tmp))
+
+    escaped = tvm_tirx.IRModule.from_expr(escape).with_attr("cuda.cubin", image)
+    with pytest.raises(ValueError, match="preallocated tensor"):
+        tvm_tirx.compile(escaped, target=host)
 
     @T.function
     def cooperative(x: T.Tensor((1,), T.int32)):
@@ -540,6 +638,119 @@ def test_checked_cuda_calls():
             LowerCUDAHostLaunch(b"")(tvm_tirx.IRModule.from_expr(invalid))
 
 
+def test_standalone_selection():
+    from tvm_tirx.backend.cuda.host_object import _requires_cuda_host
+
+    mod = tvm_tirx.IRModule()
+    assert mod.get_attr("cuda.standalone") is None
+    assert not _requires_cuda_host(mod)
+    for flag in (False, True):
+        marked = mod.with_attr("cuda.standalone", flag)
+        assert marked.get_attr("cuda.standalone") is flag
+        assert _requires_cuda_host(marked) is flag
+    with pytest.raises(TypeError, match="boolean"):
+        _requires_cuda_host(mod.with_attr("cuda.standalone", "false"))
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(sys.platform != "linux" or not env.has_cuda(), reason="requires Linux and CUDA")
+@pytest.mark.parametrize("host", ["c", "llvm"])
+def test_generated_standalone(host, tmp_path):
+    n = T.dynamic("n", dtype="int32")
+
+    @T.function
+    def scale(x: T.Tensor((n,), T.float32)):
+        with T.device_entry(launch=T.cuda.LaunchConfig(grid=T.ceildiv(n, 32), block=32)):
+            i = T.cuda.block_idx("x") * 32 + T.cuda.thread_idx("x")
+            if i < n:
+                x[i] = x[i] * T.float32(2)
+
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
+    mod = tvm_tirx.IRModule.from_expr(scale)
+    enabled = mod.with_attr("cuda.standalone", True)
+    ex = tvm_tirx.compile(enabled, target=target)
+    assert not ex.mod.imports
+    assert enabled.attrs["cuda.standalone"] and "cuda.standalone" not in mod.attrs
+    so = tmp_path / "scale.so"
+    ex.export_library(so)
+    lib = tvm_ffi.load_module(so, keep_module_alive=False)
+    values = np.arange(513, dtype="float32")
+    x = tvm_tirx.runtime.tensor(values, tvm_tirx.cuda(0))
+    lib["scale"](x)
+    np.testing.assert_array_equal(x.numpy(), values * 2)
+    if host == "llvm":
+        assert tvm_tirx.compile(mod, target=target).mod.imports
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(sys.platform != "linux" or not env.has_cuda(), reason="requires Linux and CUDA")
+@pytest.mark.parametrize("host", ["c", "llvm"])
+def test_standalone_workspace(host, cubin, tmp_path):
+    n = T.dynamic("n", dtype="int32")
+
+    @T.function
+    def pipeline(x: T.Tensor((n,), T.float32), y: T.Tensor((n,), T.float32), t: T.int32) -> T.int32:
+        tmp = T.alloc_tensor(ty_args=[T.Tensor((n,), T.float32)])
+        T.cuda.launch("add_one", T.ceildiv(n, 64), 64, (x, tmp, n))
+        if t == -1:
+            return T.int32(1)
+        if t == -2:
+            T.cuda.driver("cuDeviceGet", -1, out="int32")
+        T.cuda.launch("add_one", T.ceildiv(n, t), t, (tmp, y, n))
+        return T.int32(0)
+
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
+    mod = tvm_tirx.IRModule.from_expr(pipeline).with_attr("cuda.cubin", cubin)
+    ex = tvm_tirx.compile(mod, target=target)
+    obj = tmp_path / "pipeline.o"
+    ex.mod.write_to_file(str(obj))
+    data = obj.read_bytes()
+    assert b"cudaMallocAsync" in data and b"cudaFreeAsync" in data
+    assert b"TVMBackendAllocWorkspace" not in data
+    assert b"TVMFFIErrorSetRaisedFromCStrParts." not in data
+    values = np.arange(513, dtype="float32")
+    dev = tvm_tirx.cuda(0)
+    x = tvm_tirx.runtime.tensor(values, dev)
+    y = tvm_tirx.runtime.empty(values.shape, "float32", dev)
+    fn = ex["pipeline"]
+    assert fn(x, y, -1) == 1
+    with pytest.raises(RuntimeError, match="cuDeviceGet"):
+        fn(x, y, -2)
+    with pytest.raises(ValueError, match=r"block\.x"):
+        fn(x, y, 0)
+    assert fn(x, y, 32) == 0
+    np.testing.assert_array_equal(y.numpy(), values + 2)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(sys.platform != "linux" or not env.has_cuda(), reason="requires Linux and CUDA")
+@pytest.mark.parametrize("host", ["c", "llvm"])
+def test_generated_workspace(host):
+    @T.function
+    def pipeline(x: T.Tensor((32,), T.float32), s: T.handle):
+        tmp = T.alloc_tensor(ty_args=[T.Tensor((32,), T.float32)])
+        with T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32, stream=s)):
+            i = T.cuda.thread_idx("x")
+            tmp[i] = x[i] + T.float32(1)
+        with T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32, stream=s)):
+            j = T.cuda.thread_idx("x")
+            x[j] = tmp[j] * T.float32(2)
+
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
+    mod = tvm_tirx.IRModule.from_expr(pipeline).with_attr("cuda.standalone", True)
+    ex = tvm_tirx.compile(mod, target=target)
+    values = np.arange(32, dtype="float32")
+    dev = tvm_tirx.cuda(0)
+    x = tvm_tirx.runtime.tensor(values, dev)
+    stream = dev.create_raw_stream()
+    try:
+        ex["pipeline"](x, ctypes.c_void_p(stream))
+        dev.sync(stream)
+        np.testing.assert_array_equal(x.numpy(), (values + 1) * 2)
+    finally:
+        dev.free_raw_stream(stream)
+
+
 @pytest.fixture(scope="module")
 def cubin():
     from tvm_tirx.backend.cuda.compiler import compile_source
@@ -662,13 +873,53 @@ def test_compile_cubin(host, cubin, tmp_path, monkeypatch):
 @pytest.mark.gpu
 @pytest.mark.skipif(sys.platform != "linux" or not env.has_cuda(), reason="requires Linux and CUDA")
 @pytest.mark.parametrize("host", ["c", "llvm"])
+def test_scoped_stream_execution(host, cubin):
+    entry = T.cuda.kernel("ops.add_one", args=("handle", "handle", "int32"))
+
+    @T.function
+    def run(x: T.Tensor((32,), T.float32), a: T.handle, b: T.handle, event: T.handle):
+        with T.cuda.stream(a):
+            T.cuda.launch(entry, 1, 32, (x, x, 32))
+            T.cuda.record_event(event)
+        with T.cuda.stream(b):
+            T.cuda.wait_event(event)
+            with T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32)):
+                i = T.cuda.thread_idx("x")
+                x[i] = x[i] * T.float32(2)
+
+    from cuda.bindings import driver
+
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
+    mod = tvm_tirx.IRModule.from_expr(run).with_attr("cuda.cubin", {"ops": cubin})
+    ex = tvm_tirx.compile(mod, target=target)
+    values = np.arange(32, dtype="float32")
+    dev = tvm_tirx.cuda(0)
+    x = tvm_tirx.runtime.tensor(values, dev)
+    a, b = dev.create_raw_stream(), dev.create_raw_stream()
+    try:
+        status, event = driver.cuEventCreate(0)
+        assert int(status) == 0
+        try:
+            ex["run"](x, ctypes.c_void_p(a), ctypes.c_void_p(b), ctypes.c_void_p(int(event)))
+            dev.sync(b)
+            np.testing.assert_array_equal(x.numpy(), (values + 1) * 2)
+        finally:
+            driver.cuEventDestroy(event)
+    finally:
+        dev.free_raw_stream(a)
+        dev.free_raw_stream(b)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(sys.platform != "linux" or not env.has_cuda(), reason="requires Linux and CUDA")
+@pytest.mark.parametrize("host", ["c", "llvm"])
 def test_checked_calls_without_cubin(host, tmp_path):
     @T.function
     def query(ordinal: T.int32) -> T.int32:
         T.cuda.driver("cuInit", 0)
-        device = T.cuda.driver("cuDeviceGet", ordinal, out="int32")
-        T.cuda.runtime("cudaSetDevice", device)
-        return T.cuda.runtime("cudaGetDevice", out="int32")
+        device = T.cuda.driver.cuDeviceGet(ordinal)
+        T.cuda.runtime.cudaSetDevice(device)
+        return T.cuda.runtime.cudaGetDevice()
 
     target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()}, host=host)
     ex = tvm_tirx.compile(query, target=target)

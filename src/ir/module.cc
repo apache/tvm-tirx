@@ -270,10 +270,9 @@ TVM_FFI_STATIC_INIT_BLOCK() {
            [](ffi::RValueRef<IRModule> mod, ffi::Map<ffi::String, ffi::Any> attr_map) -> IRModule {
              return WithAttrs(*std::move(mod), attr_map);
            })
-      .def("ir.IRModuleGetAttr",
-           [](IRModule mod, ffi::String key) -> ffi::Optional<ffi::ObjectRef> {
-             return mod->GetAttr<ffi::ObjectRef>(key);
-           });
+      .def("ir.IRModuleGetAttr", [](IRModule mod, ffi::String key) -> ffi::Any {
+        return mod->attrs->dict.Get(key).value_or(ffi::Any());
+      });
 }
 
 }  // namespace tvm

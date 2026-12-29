@@ -18,6 +18,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 
 def _checked_call(api, name, args):
     from tvm_tirx.tirx.op import call_extern
@@ -71,17 +73,106 @@ def _emit(call, name, args, out):
     return as_handle(result[0]) if out == "handle" else result[0]
 
 
-def driver(name: str, *args, out: str | None = None):
-    """Emit a checked CUDA Driver call in a standalone host function.
+class _Signature:
+    """One checked API. Count inputs apart from a known leading output pointer."""
 
-    For an API writing an int or opaque handle through its first argument, specify
-    out="int32" or out="handle" and pass only the remaining arguments. The builder
-    inserts the output pointer and returns a read of the result after the check.
-    Omit out for a statement with all arguments supplied explicitly.
-    """
-    return _emit(driver_call, name, args, out)
+    def __init__(self, inputs, out=None):
+        self.inputs = inputs
+        self.out = out
+
+    def __set_name__(self, owner, name):
+        self.name = name
+
+    def __get__(self, api, owner):
+        if api is None:
+            return self
+
+        def emit(*args, out=None):
+            if out is not None and out != self.out:
+                raise TypeError(f"{self.name} does not support out={out!r}")
+            if self.out and out is None and len(args) == self.inputs + 1:
+                # Keep the C spelling with an explicit first output pointer.
+                from tvm_tirx import ir
+
+                if not isinstance(args[0], ir.Expr) or not isinstance(args[0].ty, ir.PtrType):
+                    raise TypeError(f"{self.name} expects an output pointer as argument 1")
+                return api(self.name, *args)
+            if len(args) != self.inputs:
+                raise TypeError(f"{self.name} expects {self.inputs} inputs, got {len(args)}")
+            return api(self.name, *args, out=self.out)
+
+        return emit
 
 
-def runtime(name: str, *args, out: str | None = None):
-    """Emit a checked CUDA Runtime call with the same output convention as driver."""
-    return _emit(runtime_call, name, args, out)
+class _CheckedAPI:
+    """Both spellings use the same checked call and host output storage."""
+
+    def __init__(self, call, prefix):
+        self._call = call
+        self._prefix = prefix
+
+    def __call__(self, name: str, *args, out: str | None = None):
+        return _emit(self._call, name, args, out)
+
+    def __getattr__(self, name):
+        suffix = name.removeprefix(self._prefix)
+        if suffix == name or not suffix[:1].isupper():
+            raise AttributeError(name)
+        # Unlisted status-returning APIs still accept explicit out=.
+        return partial(self, name)
+
+
+class _Driver(_CheckedAPI):
+    """Checked Driver API calls returning CUresult."""
+
+    cuInit = _Signature(1)
+    cuDeviceGet = _Signature(1, "int32")
+    cuDeviceGetCount = _Signature(0, "int32")
+    cuDeviceGetAttribute = _Signature(2, "int32")
+    cuCtxGetCurrent = _Signature(0, "handle")
+    cuLibraryLoadData = _Signature(7, "handle")
+    cuLibraryGetKernel = _Signature(2, "handle")
+    cuKernelGetFunction = _Signature(1, "handle")
+    cuFuncGetAttribute = _Signature(2, "int32")
+    cuFuncSetAttribute = _Signature(3)
+    cuLaunchKernelEx = _Signature(4)
+    cuEventRecord = _Signature(2)
+    cuStreamWaitEvent = _Signature(3)
+
+
+class _Runtime(_CheckedAPI):
+    """Checked Runtime API calls returning cudaError_t."""
+
+    cudaGetDevice = _Signature(0, "int32")
+    cudaGetDeviceCount = _Signature(0, "int32")
+    cudaSetDevice = _Signature(1)
+    cudaDeviceSynchronize = _Signature(0)
+
+
+driver = _Driver(driver_call, "cu")
+runtime = _Runtime(runtime_call, "cuda")
+
+
+def _event_stream(event, value):
+    from tvm_tirx import ir
+
+    from ..launch._impl import _current_stream
+
+    if value is None:
+        value = _current_stream.get()
+    if value is None:
+        raise ValueError("Supply stream= or use a T.cuda.stream scope for this event")
+    for name, handle in (("event", event), ("stream", value)):
+        if not isinstance(handle, ir.Expr) or not isinstance(handle.ty, ir.PtrType):
+            raise TypeError(f"Expected a CUDA {name} handle")
+    return value
+
+
+def record_event(event, *, stream=None):
+    """Record an existing CUDA event on an explicit or scoped stream."""
+    return driver.cuEventRecord(event, _event_stream(event, stream))
+
+
+def wait_event(event, *, stream=None):
+    """Enqueue a dependency on an existing CUDA event without synchronizing the host."""
+    return driver.cuStreamWaitEvent(_event_stream(event, stream), event, 0)
