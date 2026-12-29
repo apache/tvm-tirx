@@ -18,6 +18,9 @@
 
 from __future__ import annotations
 
+import typing as _typing
+from dataclasses import dataclass as _dataclass
+
 from tvm_tirx import ir as _ir
 from tvm_tirx.backend.cuda import op as _cuda_op
 from tvm_tirx.ir._expose_api import _init_exposed_op_api, _make_op_api
@@ -28,14 +31,17 @@ from .axis import Axis as Axis
 from .backend_config import BackendConfig as BackendConfig
 from .lang.host import driver as driver
 from .lang.host import driver_call as driver_call
+from .lang.host import record_event as record_event
 from .lang.host import runtime as runtime
 from .lang.host import runtime_call as runtime_call
+from .lang.host import wait_event as wait_event
 from .launch import AccessPolicyWindow as AccessPolicyWindow
 from .launch import KernelAttributes as KernelAttributes
 from .launch import LaunchCompletionEvent as LaunchCompletionEvent
 from .launch import LaunchConfig as LaunchConfig
 from .launch import MemSyncDomainMap as MemSyncDomainMap
 from .launch import ProgrammaticEvent as ProgrammaticEvent
+from .launch._impl import stream as stream
 from .ptx.engine import PTXNamespace as _PTXNamespace
 from .ptx.engine import _InstrChain
 from .thread_scope import ThreadScope as ThreadScope
@@ -71,9 +77,54 @@ def _kernel_arg(kernel, index, arg):
     return arg
 
 
-def launch(kernel: str, grid, block, args=(), *, stream=None, dynamic_smem_bytes=None, **options):
+def _kernel_name(kernel):
+    if not (
+        isinstance(kernel, str)
+        and kernel.isascii()
+        and all(part.isidentifier() for part in kernel.split(".", 1))
+    ):
+        raise ValueError(f"Expected CUDA kernel symbol 'kernel' or 'cubin.kernel', got {kernel!r}")
+    return kernel
+
+
+@_dataclass(frozen=True)
+class _Kernel:
+    name: str
+    args: tuple[str, ...]
+
+    def check(self, operands):
+        if len(operands) != len(self.args):
+            raise TypeError(f"{self.name} expects {len(self.args)} arguments, got {len(operands)}")
+        for index, (arg, expected) in enumerate(zip(operands, self.args), 1):
+            ty = arg.ty
+            actual = "handle" if isinstance(ty, _ir.PtrType) else str(getattr(ty, "dtype", ty))
+            if actual != expected:
+                raise TypeError(f"{self.name} argument {index} expects {expected}, got {actual}")
+
+
+def kernel(name: str, *, args):
+    """Declare the expected external ABI for a named kernel, without loading an image."""
+    allowed = {
+        "handle",
+        "float16",
+        "bfloat16",
+        "float32",
+        "float64",
+        *(f"{kind}{bits}" for kind in ("int", "uint") for bits in (8, 16, 32, 64)),
+    }
+    if not isinstance(args, (tuple, list)) or any(
+        not isinstance(ty, str) or ty not in allowed for ty in args
+    ):
+        raise TypeError(f"{name} expects a sequence of CUDA ABI type names, got {args!r}")
+    return _Kernel(_kernel_name(name), tuple(args))
+
+
+def launch(
+    kernel: str | _Kernel, grid, block, args=(), *, stream=None, dynamic_smem_bytes=None, **options
+):
     """Launch a named CUDA kernel from host TVMScript.
 
+    A reference from ``T.cuda.kernel`` checks the argument ABI during construction.
     Each of ``grid`` and ``block`` accepts an integer expression or a tuple of
     one to three expressions in x, y, z order. Missing dimensions default to 1.
     Pass a tuple or list in kernel ABI order. Compact global tensor variables
@@ -90,12 +141,8 @@ def launch(kernel: str, grid, block, args=(), *, stream=None, dynamic_smem_bytes
     from tvm_tirx.script.ir_builder.stmt import unpack_
     from tvm_tirx.tirx.op import call_ffi_kernel
 
-    if not (
-        isinstance(kernel, str)
-        and kernel.isascii()
-        and all(part.isidentifier() for part in kernel.split(".", 1))
-    ):
-        raise ValueError(f"Expected CUDA kernel symbol 'kernel' or 'cubin.kernel', got {kernel!r}")
+    ref = kernel if isinstance(kernel, _Kernel) else None
+    kernel = ref.name if ref else _kernel_name(kernel)
     try:
         config = LaunchConfig(
             grid=unpack_(grid),
@@ -110,7 +157,11 @@ def launch(kernel: str, grid, block, args=(), *, stream=None, dynamic_smem_bytes
     if not isinstance(args, tuple | list | Array):
         raise TypeError(f"{kernel} expects an argument sequence. Use (arg,) for one argument.")
     operands = [_kernel_arg(kernel, i, arg) for i, arg in enumerate(args, 1)]
-    return call_ffi_kernel(kernel, *operands, launch=config)
+    call = call_ffi_kernel(kernel, *operands, launch=config)
+    if ref is not None:
+        # Check the converted IR operands, excluding the symbol and launch fields.
+        ref.check(call.args[1 : 1 + len(operands)])
+    return call
 
 
 class _CpAsyncRaw:
@@ -313,6 +364,11 @@ class PTXNamespace(_PTXNamespace):
     def _family(self, token):
         chain = super()._family(token)
         return None if chain is None else _ScriptInstrChain(chain._cands)
+
+
+if _typing.TYPE_CHECKING:
+    # The operator names installed below are only known at runtime.
+    def __getattr__(name: str) -> _typing.Any: ...
 
 
 _init_exposed_op_api("tirx.cuda", __name__, wrapper=_auto_emit_void_call)
