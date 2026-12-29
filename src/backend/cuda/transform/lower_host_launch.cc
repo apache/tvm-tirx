@@ -23,6 +23,7 @@
 #include <tvm/ffi/extra/structural_mutate.h>
 #include <tvm/ffi/extra/structural_visit.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/analysis.h>
 #include <tvm/ir/prim/op.h>
 #include <tvm/ir/unique_name_supply.h>
 #include <tvm/target/target.h>
@@ -102,10 +103,8 @@ enum class API { kDriver, kRuntime };
 
 // The error-string lookups themselves are raw calls. A failed lookup must
 // neither recurse nor overwrite the original failing API's name.
-void CheckedCall(Stmts* stmts, API api, ffi::String name, const Args& args,
-                 PrimVar status = PrimVar("status", PrimType::Int(32))) {
+void CheckStatus(Stmts* stmts, API api, ffi::String name, PrimExpr status) {
   const char* header = api == API::kDriver ? "cuda.h" : "cuda_runtime_api.h";
-  stmts->push_back(Bind(status, External(status.ty(), header, name, args)));
   Stmts fail;
   auto parts = Stack(&fail, "error_parts", PrimType::UInt(64), 2);
   fail.push_back(TensorStore(parts, {0}, Word(Handle(StringImm(name + ": ")))));
@@ -123,6 +122,13 @@ void CheckedCall(Stmts* stmts, API api, ffi::String name, const Args& args,
                         {StringImm("RuntimeError"), Handle(parts.data()), IntImm::Int32(2)})));
   fail.push_back(Fail());
   stmts->push_back(If(status != 0, SeqStmt(fail)));
+}
+
+void CheckedCall(Stmts* stmts, API api, ffi::String name, const Args& args,
+                 PrimVar status = PrimVar("status", PrimType::Int(32))) {
+  const char* header = api == API::kDriver ? "cuda.h" : "cuda_runtime_api.h";
+  stmts->push_back(Bind(status, External(status.ty(), header, name, args)));
+  CheckStatus(stmts, api, name, status);
 }
 
 void Require(Stmts* stmts, PrimExpr condition, const std::string& message) {
@@ -359,17 +365,212 @@ bool HasCheckedCalls(const IRModule& mod) {
   return found.has_value();
 }
 
+// Only a direct pointer operand can borrow a local allocation. Check this before
+// argument packing obscures which stream uses the pointer. An allocation site
+// owns one cleanup slot, so it must execute at most once per host invocation.
+class WorkspacePlan : public StmtExprVisitor {
+ public:
+  struct Buffer {
+    int slot;
+    bool used{false};
+    ffi::Optional<Expr> stream;
+  };
+  std::map<const VarObj*, Buffer> buffers;
+
+ private:
+  int loop_depth_{0};
+
+  static bool IsNullStream(const Expr& stream) {
+    auto* call = stream.as<CallObj>();
+    return call && call->op.same_as(reinterpret_op()) && call->args.size() == 1 &&
+           call->args[0].as<IntImmObj>() && call->args[0].as<IntImmObj>()->value == 0;
+  }
+
+  ffi::Optional<VisitInterrupt> Visit_(const ForObj* op) final {
+    ++loop_depth_;
+    auto result = StmtExprVisitor::Visit_(op);
+    --loop_depth_;
+    return result;
+  }
+
+  ffi::Optional<VisitInterrupt> Visit_(const WhileObj* op) final {
+    ++loop_depth_;
+    auto result = StmtExprVisitor::Visit_(op);
+    --loop_depth_;
+    return result;
+  }
+
+  ffi::Optional<VisitInterrupt> Visit_(const BindObj* op) final {
+    auto* call = op->value.as<CallObj>();
+    if (call && call->op.same_as(alloc_tensor_op())) {
+      auto tensor = op->var.as_or_throw<TensorVar>();
+      TVM_FFI_CHECK(loop_depth_ == 0 && tensor.scope() == runtime::MemoryScope::Global() &&
+                        tensor.ty()->HasDefaultLayout() && tensor.dtype().IsScalar() &&
+                        tensor.dtype().bits() % 8 == 0 && tensor.ty()->data_alignment <= 256,
+                    ValueError)
+          << "Standalone CUDA workspace needs a compact global tensor outside loops. "
+          << "Otherwise pass a preallocated tensor";
+      buffers.emplace(op->var.get(), Buffer{static_cast<int>(buffers.size()), false, {}});
+      return Visit(op->value);
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  ffi::Optional<VisitInterrupt> Visit_(const VarObj* var) final {
+    TVM_FFI_CHECK(!buffers.count(var), ValueError)
+        << "Standalone CUDA workspace can only be passed directly to a kernel. "
+        << "For other uses pass a preallocated tensor";
+    return StmtExprVisitor::Visit_(var);
+  }
+
+  ffi::Optional<VisitInterrupt> Visit_(const CallObj* call) final {
+    if (buffers.empty()) return StmtExprVisitor::Visit_(call);
+    if (call->op.same_as(call_extern_op()) && !call->args.empty()) {
+      auto* name = call->args[0].as<StringImmObj>();
+      TVM_FFI_CHECK(!name || (name->value != "cudaSetDevice" && name->value != "cuCtxSetCurrent"),
+                    ValueError)
+          << "Cannot switch CUDA devices with live workspace";
+    }
+    if (!call->op.same_as(call_ffi_kernel_op())) {
+      return StmtExprVisitor::Visit_(call);
+    }
+    const auto* attrs = call->attrs.as<CallFFIKernelAttr>();
+    TVM_FFI_CHECK(attrs, ValueError) << "Expected CUDA launch metadata";
+    tvm_cuda_launch::PackedLaunchPlan plan(attrs->launch_fields, attrs->launch_params,
+                                           attrs->kernel_attrs);
+    size_t split = plan.LaunchBegin(call->args.size(), attrs->num_kernel_args);
+    ffi::Optional<Expr> stream;
+    for (const auto& op : plan.operands) {
+      if (op.field == tvm_cuda_launch::Field::kStream) {
+        TVM_FFI_CHECK(op.index >= 0, ValueError) << "Expected a CUDA stream operand";
+        stream = call->args[split + op.index];
+      }
+    }
+    for (size_t i = 0; i < call->args.size(); ++i) {
+      const auto& arg = call->args[i];
+      auto* ptr = arg.as<CallObj>();
+      if (i > 0 && i < split && ptr && ptr->op.same_as(tensor_data_ptr_op())) {
+        auto it = buffers.find(ptr->args[0].as<VarObj>());
+        if (it != buffers.end()) {
+          Buffer& buf = it->second;
+          TVM_FFI_CHECK(!stream || stream.value().as<VarObj>() || IsNullStream(*stream), ValueError)
+              << "Bind the CUDA stream to a handle before allocating workspace";
+          TVM_FFI_CHECK(!buf.used || (buf.stream.has_value() == stream.has_value() &&
+                                      (!stream || stream.value().same_as(buf.stream.value()) ||
+                                       (IsNullStream(*stream) && IsNullStream(*buf.stream)))),
+                        ValueError)
+              << "Standalone CUDA workspace requires a single stream per temporary tensor";
+          buf.used = true;
+          buf.stream = stream;
+          continue;
+        }
+      }
+      Visit(arg);
+    }
+    return std::nullopt;
+  }
+};
+
+// The inner function publishes a pointer only after cudaMallocAsync succeeds.
+// Its caller owns the zero-initialized slots, including on implicit exits from
+// assertions, packed callbacks, library initialization or checked CUDA calls.
+Stmt AllocateTemporary(const TensorVar& tensor, const WorkspacePlan::Buffer& buffer,
+                       const TensorVar& slots) {
+  Stmts stmts;
+  PrimExpr bytes = IntImm::Int64(tensor.dtype().StorageBytes());
+  for (const PrimExpr& extent : tensor.shape()) {
+    PrimVar size("extent", PrimType::Int(64));
+    stmts.push_back(Bind(size, prim::cast(extent, size.ty())));
+    Require(&stmts, size > 0, "CUDA workspace extents must be positive");
+    Require(&stmts, size <= truncdiv(IntImm::Int64(INT64_MAX), bytes),
+            "CUDA workspace exceeds addressable memory");
+    bytes = bytes * size;
+  }
+  Var stream("workspace_stream", PtrType::VoidPtrType());
+  if (buffer.stream) {
+    stmts.push_back(Bind(stream, Handle(*buffer.stream)));
+  } else {
+    auto device = Stack(&stmts, "device", PrimType::Int(32));
+    CheckedCall(&stmts, API::kRuntime, "cudaGetDevice", {Handle(device.data())});
+    stmts.push_back(
+        Bind(stream, External(stream->ty, "tvm/ffi/extra/c_env_api.h", "TVMFFIEnvGetStream",
+                              {IntImm::Int32(kDLCUDA), TensorLoad(device, {0})})));
+  }
+  auto data = Stack(&stmts, "allocation", PrimType::UInt(64));
+  CheckedCall(&stmts, API::kRuntime, "cudaMallocAsync", {Handle(data.data()), bytes, stream});
+  int index = 2 * buffer.slot;
+  auto ptr = TensorLoad(data, {0});
+  stmts.push_back(TensorStore(slots, {index}, ptr));
+  stmts.push_back(TensorStore(slots, {index + 1}, Word(stream)));
+  stmts.push_back(
+      Bind(tensor, Call(tensor.ty(), decl_tensor_op(),
+                        {tirx::reinterpret(tensor.ty()->DataPtrType(), ptr)}, {}, {tensor.ty()})));
+  return SeqStmt(stmts);
+}
+
+Function WithCleanup(Function func, GlobalVar inner, int count) {
+  Stmts stmts;
+  auto slots = Stack(&stmts, "allocations", PrimType::UInt(64), count * 2);
+  for (int i = 0; i < count; ++i) {
+    stmts.push_back(TensorStore(slots, {2 * i}, IntImm(PrimType::UInt(64), 0)));
+  }
+  Args args(func->params.begin(), func->params.end());
+  args.push_back(slots.data());
+  PrimVar result("status", PrimType::Int(32));
+  stmts.push_back(Bind(result, Call(result.ty(), inner, args)));
+  // Release every successful allocation. Never replace the body's primary error.
+  auto error = Stack(&stmts, "release_error", PrimType::Int(32));
+  stmts.push_back(TensorStore(error, {0}, IntImm::Int32(0)));
+  for (int i = count - 1; i >= 0; --i) {
+    auto ptr = TensorLoad(slots, {2 * i});
+    auto stream = TensorLoad(slots, {2 * i + 1});
+    PrimVar status("free_status", PrimType::Int(32));
+    Stmts release{Bind(status, External(status.ty(), "cuda_runtime_api.h", "cudaFreeAsync",
+                                        {Handle(ptr), Handle(stream)})),
+                  If(TensorLoad(error, {0}) == 0, TensorStore(error, {0}, status))};
+    stmts.push_back(If(ptr != 0, SeqStmt(release)));
+  }
+  stmts.push_back(If(result != 0, Fail()));
+  CheckStatus(&stmts, API::kRuntime, "cudaFreeAsync", TensorLoad(error, {0}));
+  stmts.push_back(Return(IntImm::Int32(0)));
+  return RenewDef(Function(func->params, SeqStmt(stmts), func->ret_type, func->attrs, func->loc));
+}
+
 class HostLowerer : public StmtExprMutator {
  public:
   HostLowerer(Libraries* libraries, ffi::Optional<Function> launch)
       : libraries_(libraries), launch_(launch) {}
 
-  Function Apply(Function func) {
+  Function Apply(Function func, IRModuleObj* mod) {
     launches_ = 0;
+    workspace_ = ffi::make_object<WorkspacePlan>();
+    workspace_->Visit(func->body);
+    int count = static_cast<int>(workspace_->buffers.size());
+    slots_ = std::nullopt;
+    Stmts prefix;
+    Var storage("workspace", PtrType(PrimType::UInt(64)));
+    if (count) {
+      TVM_FFI_CHECK(func->GetAttr(tvm::attr::kGlobalSymbol) &&
+                        func->ret_type.as_or_throw<PrimType>() == PrimType::Int(32),
+                    ValueError)
+          << "Standalone CUDA workspace requires a packed entry";
+      slots_ = View(&prefix, "slots", PrimType::UInt(64), count * 2, storage);
+    }
     auto body = Mutate(func->body, InplaceMode::kDisallow).ValueOrUnchanged(func->body);
-    // Constant branches in a renewed template (e.g. throw_last_error)
-    // can still share statement identity between two expansions.
     if (launches_ > 1) body = SeqStmt(tirx::MakeStmtUnique(body));
+    if (count) {
+      prefix.push_back(body);
+      auto params = func->params;
+      params.push_back(storage);
+      auto target = func->GetAttr(tvm::attr::kTarget).value();
+      Function worker(params, SeqStmt(prefix), func->ret_type,
+                      DictAttrs({{tvm::attr::kTarget.name, target}}));
+      TVM_FFI_CHECK(UndefinedVars(worker->body, worker->params).empty(), ValueError)
+          << "Workspace stream must be available at the allocation site";
+      GlobalVar inner(libraries_->names->FreshName("__tirx_with_workspace"));
+      mod->Add(inner, RenewDef(worker));
+      return WithCleanup(func, inner, count);
+    }
     func.CopyOnWrite()->body = body;
     return func;
   }
@@ -408,6 +609,9 @@ class HostLowerer : public StmtExprMutator {
   }
 
   UnchangedOr<Stmt> Mutate_(const BindObj* stmt, InplaceMode mode) final {
+    if (auto it = workspace_->buffers.find(stmt->var.get()); it != workspace_->buffers.end()) {
+      return AllocateTemporary(stmt->var.as_or_throw<TensorVar>(), it->second, slots_.value());
+    }
     // MakePackedAPI already uses this status for its early return. Set the FFI
     // error first to avoid propagating a stale message on a bad device.
     auto* call = stmt->value.as<CallObj>();
@@ -438,6 +642,8 @@ class HostLowerer : public StmtExprMutator {
     return StmtExprMutator::Mutate_(call, mode);
   }
 
+  ffi::ObjectPtr<WorkspacePlan> workspace_;
+  ffi::Optional<TensorVar> slots_;
   size_t launches_ = 0;
   Libraries* libraries_;
   ffi::Optional<Function> launch_;
@@ -469,7 +675,7 @@ Pass LowerCUDAHostLaunch(Cubins images, ffi::Optional<KernelImages> generated,
     for (const auto& [gv, func] : funcs) {
       auto f = func.as_or_throw<Function>();
       if (!target) target = f->GetAttr(tvm::attr::kTarget);
-      result->Update(gv, lower->Apply(f));
+      result->Update(gv, lower->Apply(f, result));
     }
     for (const auto& [symbol, init] : libraries.used) {
       TVM_FFI_CHECK(target.has_value(), ValueError) << "Expected a bound host target";
@@ -477,7 +683,8 @@ Pass LowerCUDAHostLaunch(Cubins images, ffi::Optional<KernelImages> generated,
         return WithAttrs(f, {{tvm::attr::kTarget.name, target.value()}});
       };
       auto image = GenericConst(PtrType::VoidPtrType(), images.at(symbol));
-      result->Add(init, attach(lower->Apply(tirx::BindTrailingParams(load.value(), {image}))));
+      result->Add(init,
+                  attach(lower->Apply(tirx::BindTrailingParams(load.value(), {image}), result)));
       // The private loader name keys the same static handle in the launch template.
       auto dtor = tirx::BindTrailingParams(unload.value(), {StringImm(init->name_hint)});
       result->Add(GlobalVar(names->FreshName("__tirx_unload_library")), attach(dtor));
