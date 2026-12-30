@@ -747,8 +747,6 @@ def test_vectorized_intrin1(*, backend_config):
             tvm_tirx.tirx.tan,
             tvm_tirx.tirx.atan,
             tvm_tirx.tirx.tanh,
-            tvm_tirx.tirx.cosh,
-            tvm_tirx.tirx.sinh,
         }
         if dtype == "float16" and tvm_intrin in skip_set:
             print(f"Skip because '{tvm_intrin.__name__}' does not support fp16 yet")
