@@ -311,6 +311,29 @@ def test_traced_python_if_on_symbolic_equality_raises():
     assert any(isinstance(arg, ir.prim.EQ) for call in _calls(builder.get()) for arg in call.args)
 
 
+def test_traced_chained_equality_raises():
+    # `&` binds tighter than `==`, so `a == 0 & b == 0` is the chain `a == (0 & b) == 0`.
+    # Identity decided its first comparison, and one of the two was silently dropped.
+    rejected = (
+        lambda a, b: a == 0 & b == 0,
+        lambda a, b: a != 0 & b != 0,
+        lambda a, b: 1 if a == b else 2,
+        lambda a, b: not a == b,
+    )
+    with IRBuilder() as builder:
+        with I.function_():
+            a, b = I.arg_("a", T.int32), I.arg_("b", T.int32)
+            with builder.line_trace_scope():
+                for use in rejected:
+                    with pytest.raises(ValueError, match="only known at runtime"):
+                        use(a, b)
+                # Lookups ask for the object, not for its value at runtime.
+                table = {a: "a", b: "b"}
+                assert b in [a, b] and a not in [b] and a in table and table[b] == "b"
+                assert [a, b].index(b) == 1 and any(v == b for v in (a, b))
+                assert a == a and not a == None  # noqa: E711
+
+
 def test_shared_tensor_shapes_are_checked_by_compiled_host():
     import torch
 
