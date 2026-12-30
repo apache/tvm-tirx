@@ -800,11 +800,31 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
   z3::expr Dispatch_(const prim::CastObj* op) override {
     // if the inner dtype is valid, we just visit it
     if (IsZ3SupportedExpr(op->value.get()) && IsZ3SupportedExpr(op)) {
-      return VisitInt(op->value);
+      return WrapToType(VisitInt(op->value), op->value.ty(), op->ty.as_or_throw<PrimType>());
     } else {
       // otherwise, we create a new free z3 variable
       return Create(op);
     }
+  }
+  /// @brief The value of a cast to or from an unsigned type, which wraps around: 0x80000000 as
+  ///        an int32 is -2^31, and -1 as a uint32 is 2^32 - 1. A cast between signed types keeps
+  ///        the value, also to a narrower type: the value is taken to fit.
+  z3::expr WrapToType(const z3::expr& value, const PrimType& from, const PrimType& to) {
+    bool from_unsigned = from.MatchesCode(DLDataTypeCode::kDLUInt);
+    bool to_unsigned = to.MatchesCode(DLDataTypeCode::kDLUInt);
+    if (from.MatchesCode(DLDataTypeCode::kDLBool) || to.MatchesCode(DLDataTypeCode::kDLBool) ||
+        (!from_unsigned && !to_unsigned)) {
+      return value;
+    }
+    // An unsigned value always fits a wider type, and an unsigned type of the same width.
+    if (from_unsigned && (to.bits() > from.bits() || (to_unsigned && to.bits() == from.bits()))) {
+      return value;
+    }
+    ffi::BigInt range = ffi::BigInt(1) << to.bits();
+    ffi::BigInt lowest = to_unsigned ? ffi::BigInt(0) : -(ffi::BigInt(1) << (to.bits() - 1));
+    z3::expr low = IntegerValue(*ctx, lowest);
+    z3::expr size = IntegerValue(*ctx, range);
+    return z3::ite(low <= value && value < low + size, value, z3::mod(value - low, size) + low);
   }
   z3::expr Dispatch_(const VarObj* op) override { return Create(op); }
   z3::expr Dispatch_(const TensorLoadObj* op) override { return Create(op); }
@@ -920,7 +940,9 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
         return signed_value / ctx->int_val(uint64_t{1} << *shift_amount);
       }
     }
-    return VisitShiftOp(z3::ashr, op, a, b);
+    // An unsigned value shifts in zeros, a signed one its sign bit.
+    if (IsSigned(op)) return VisitShiftOp(z3::ashr, op, a, b);
+    return VisitShiftOp(z3::lshr, op, a, b);
   }
 
   z3::expr Dispatch_(const CallObj* op) override {
@@ -936,6 +958,13 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
     }
   }
 
+  /// @brief Whether the type of an integer expression is signed. The result of a bit-vector
+  ///        operation must be read back in the range of this type: 0x80000000 is -2^31 as an
+  ///        int32 and 2^31 as a uint32.
+  static bool IsSigned(const ExprObj* expr) {
+    return expr->ty.as_or_throw<PrimType>().MatchesCode(DLDataTypeCode::kDLInt);
+  }
+
   /// @brief Helper function to visit binary bitwise operations
   z3::expr VisitBitwiseOp(z3::expr (*op_func)(const z3::expr&, const z3::expr&), const ExprObj* op,
                           const PrimExpr& a, const PrimExpr& b) {
@@ -943,7 +972,8 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
 
     if (IsZ3SupportedExpr(a.get()) && IsZ3SupportedExpr(b.get())) {
       return z3::bv2int(
-          op_func(z3::int2bv(bit_width, VisitInt(a)), z3::int2bv(bit_width, VisitInt(b))), true);
+          op_func(z3::int2bv(bit_width, VisitInt(a)), z3::int2bv(bit_width, VisitInt(b))),
+          IsSigned(op));
     } else {
       return Create(op);
     }
@@ -958,7 +988,7 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
       unsigned bit_width = a.ty().bits();
       z3::expr a_int = VisitInt(a);
       z3::expr a_bv = z3::int2bv(bit_width, a_int);
-      return z3::bv2int(~a_bv, true);
+      return z3::bv2int(~a_bv, IsSigned(op));
     } else {
       return Create(op);
     }
@@ -983,7 +1013,7 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
 
       // Perform the shift in bit-vector domain, then cast back to int.
       z3::expr result_bv = op_func(a_bv, b_bv);
-      return z3::bv2int(result_bv, true);
+      return z3::bv2int(result_bv, IsSigned(op));
     } else {
       return Create(op);
     }
