@@ -161,6 +161,33 @@ def test_get_active_lane_mask(target):
     assert "get.active.lane.mask" in ll
 
 
+def test_get_active_lane_mask_int64():
+    # Regression test for https://github.com/apache/tvm/issues/21181: the
+    # intrinsic used to be declared with a hardcoded i32 signature, so an
+    # int64 base/limit failed LLVM module verification with "Call parameter
+    # type does not match function signature!".
+    target = {"kind": "llvm"}
+    if not tvm_tirx.testing.device_enabled(target):
+        pytest.skip(f"{target} not enabled")
+
+    @T.function
+    def before_i64(base: T.int64, limit: T.int64, A: T.Tensor((8,), "int1")):
+        A[0:8] = T.get_active_lane_mask(base, limit, ty="uint1x8")
+
+    out = tvm_tirx.compile(before_i64, target=tvm_tirx.target.Target(target)).mod
+    ll = out.inspect_source("ll")
+    assert "llvm.get.active.lane.mask.v8i1.i64" in ll
+
+    # The int32 case must keep its existing signature.
+    @T.function
+    def before_i32(base: T.int32, limit: T.int32, A: T.Tensor((8,), "int1")):
+        A[0:8] = T.get_active_lane_mask(base, limit, ty="uint1x8")
+
+    out = tvm_tirx.compile(before_i32, target=tvm_tirx.target.Target(target)).mod
+    ll = out.inspect_source("ll")
+    assert "llvm.get.active.lane.mask.v8i1.i32" in ll
+
+
 @pytest.mark.skip(
     reason="Vscale and get.active.lane.mask are not supported in earlier versions of LLVM",
 )

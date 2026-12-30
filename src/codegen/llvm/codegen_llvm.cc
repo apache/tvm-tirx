@@ -1515,9 +1515,11 @@ llvm::Value* CodeGenLLVM::CreateIntrinsic(const CallObj* op) {
     return builder_->CreateCall(f);
   } else if (op->op.same_as(tirx::get_active_lane_mask_op())) {
     llvm::Intrinsic::ID id = llvm::Intrinsic::get_active_lane_mask;
+    llvm::Value* base = MakeValue(args[0]);
+    llvm::Value* limit = MakeValue(args[1]);
     llvm::Function* f = GetIntrinsicDecl(id, DTypeToLLVMType(ret_type.as_or_throw<PrimType>()),
-                                         {builder_->getInt32Ty(), builder_->getInt32Ty()});
-    return builder_->CreateCall(f, {MakeValue(args[0]), MakeValue(args[1])});
+                                         {base->getType(), limit->getType()});
+    return builder_->CreateCall(f, {base, limit});
   } else {
     TVM_FFI_THROW(InternalError) << "unknown intrinsic " << op->op;
   }
