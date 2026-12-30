@@ -1695,7 +1695,7 @@ llvm::Value* CodeGenLLVM::Dispatch_(const prim::NEObj* op) {
   if (dtype.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt, DLDataTypeCode::kDLBool)) {
     return builder_->CreateICmpNE(a, b);
   } else {
-    return builder_->CreateFCmpONE(a, b);
+    return builder_->CreateFCmpUNE(a, b);
   }
 }
 

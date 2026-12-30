@@ -53,6 +53,24 @@ def test_bool_comparisons():
 
 
 @pytest.mark.skipif(not env.has_llvm(), reason="need llvm")
+@pytest.mark.parametrize("dtype", ["float16", "float32", "float64"])
+@pytest.mark.parametrize("lanes", [1, 4])
+def test_float_not_equal_with_nan(dtype, lanes):
+    @T.function
+    def compare(A: T.Tensor((8,), dtype), B: T.Tensor((8,), dtype), C: T.Tensor((8,), "bool")):
+        for i in range(8 // lanes):
+            idx = i if T.constexpr(lanes == 1) else T.ramp(i * lanes, 1, lanes)
+            C[idx] = A[idx] != B[idx]
+
+    a = np.array([np.nan, 1, np.nan, 1, 1, -0.0, np.inf, -np.inf], dtype=dtype)
+    b = np.array([1, np.nan, np.nan, 1, 2, +0.0, np.inf, np.inf], dtype=dtype)
+    output = tvm_tirx.runtime.empty((8,), "bool")
+    compiled = tvm_tirx.compile(compare, target="llvm")
+    compiled(tvm_tirx.runtime.tensor(a), tvm_tirx.runtime.tensor(b), output)
+    np.testing.assert_array_equal(output.numpy(), np.not_equal(a, b))
+
+
+@pytest.mark.skipif(not env.has_llvm(), reason="need llvm")
 def test_duplicate_function_global_symbol_diagnostic():
     @I.ir_module
     class Module:
