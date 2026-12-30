@@ -126,7 +126,7 @@ class TestCastBound(BaseCompare):
 
     @pytest.fixture(
         params=[
-            TestCase(tmod(x, 3).astype("uint32"), (0, 2)),
+            TestCase(tmod(x, 3).astype("uint32"), (0, (1 << 32) - 1)),
             TestCase(tmod(x, 3).astype("float32").astype("int32"), (-2, 2)),
         ],
         scope="session",

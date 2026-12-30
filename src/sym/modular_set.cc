@@ -29,6 +29,7 @@
 #include <tvm/ir/prim/pattern_match.h>
 #include <tvm/sym/analyzer.h>
 
+#include <algorithm>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -36,6 +37,7 @@
 #include <utility>
 
 #include "constraint_helpers.h"
+#include "int_operator.h"
 
 namespace tvm {
 namespace sym {
@@ -191,7 +193,18 @@ class ModularSetAnalyzer::Impl final
     return Dispatch(op->body);
   }
 
-  Entry Dispatch_(const prim::CastObj* op) final { return Dispatch(op->value); }
+  Entry Dispatch_(const prim::CastObj* op) final {
+    Entry value = Dispatch(op->value);
+    PrimType to = op->ty.as_or_throw<PrimType>();
+    // A cast that wraps around adds a multiple of 2^bits, so that only the power of two in the
+    // coefficient is left.
+    int bits = to.MatchesCode(DLDataTypeCode::kDLBool) ? 0 : std::min(to.bits(), 62);
+    int64_t coeff = std::gcd(value.coeff, int64_t{1} << bits);
+    if (coeff == value.coeff) return value;
+    ConstIntBound bound = parent_->const_int_bound(op->value);
+    if (CastKeepsValue(bound->min_value, bound->max_value, op->value.ty(), to)) return value;
+    return Entry(coeff, value.base);
+  }
 
   Entry Dispatch_(const IntImmObj* op) final {
     if (auto value = op->value.as<int64_t>(); value.has_value()) return Entry(0, *value);

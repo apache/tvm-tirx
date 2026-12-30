@@ -1862,3 +1862,12 @@ def test_allow_uint_as_index():
     # the mode is scoped: disabled again afterwards
     assert tvm_ffi.structural_equal(analyzer.rewrite_simplify(check), unscoped)
     assert not tvm_ffi.structural_equal(analyzer.rewrite_simplify(np2), T.uint32(0))
+
+
+def test_comparison_of_wrapping_cast():
+    analyzer = tvm_tirx.sym.Analyzer()
+    x = tirx.Var("x", "uint32")
+    condition = x.astype("int32") < 0
+    assert tvm_ffi.structural_equal(analyzer.simplify(condition), condition)
+    small = tirx.bitwise_and(x, tirx.const(7, "uint32")).astype("int32") < 0
+    assert tvm_ffi.structural_equal(analyzer.simplify(small), T.bool(False))

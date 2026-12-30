@@ -25,7 +25,10 @@
 #define TVM_SYM_INT_OPERATOR_H_
 
 #include <tvm/ffi/big_int.h>
+#include <tvm/ir/prim/const_fold.h>
 #include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/sym/analyzer.h>
 
 #include <limits>
 #include <numeric>
@@ -114,6 +117,31 @@ inline ffi::BigInt ZeroAwareGCD(ffi::BigInt a, ffi::BigInt b) {
     std::swap(a, b);
   }
   return b;
+}
+
+/*!
+ * \brief Whether a cast between integer types keeps every value in [lower, upper].
+ * \param lower The lower bound of the value, or ConstIntBound::kNegInf.
+ * \param upper The upper bound of the value, or ConstIntBound::kPosInf.
+ * \param from The source type.
+ * \param to The target type.
+ * \return Whether no value changes. Always true if one of the types is no integer type.
+ */
+inline bool CastKeepsValue(int64_t lower, int64_t upper, PrimType from, PrimType to) {
+  bool to_index = to.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt);
+  if (!to_index && !to.MatchesCode(DLDataTypeCode::kDLBool)) return true;
+  if (!from.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt)) return true;
+  // The caller asserts that indices do not wrap around.
+  if (to_index && AllowUIntAsIndex::Enabled()) return true;
+  // Every value is in the range of the source type, and an infinite bound says no more than that.
+  from = from.WithLanes(1);
+  to = to.WithLanes(1);
+  ffi::BigInt min_value = prim::min_value(from).as_or_throw<IntImm>()->value;
+  ffi::BigInt max_value = prim::max_value(from).as_or_throw<IntImm>()->value;
+  if (lower != ConstIntBound::kNegInf && lower > min_value) min_value = lower;
+  if (upper != ConstIntBound::kPosInf && upper < max_value) max_value = upper;
+  return prim::detail::IsRepresentable(min_value, to) &&
+         prim::detail::IsRepresentable(max_value, to);
 }
 
 }  // namespace sym

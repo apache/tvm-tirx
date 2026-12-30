@@ -582,6 +582,13 @@ class IntervalSetEvaluator : public tvm::ExprFunctor<IntervalSet(const Expr&)> {
       return IntervalSet::SinglePoint(
           prim::cast(value_set->min_value, op->ty.as_or_throw<PrimType>()));
     }
+    // The casts of the end points bound the result only if no value between them wraps around.
+    ConstIntBound lower = analyzer_->const_int_bound(value_set->min_value);
+    ConstIntBound upper = analyzer_->const_int_bound(value_set->max_value);
+    if (!CastKeepsValue(lower->min_value, upper->max_value, op->value.ty(),
+                        op->ty.as_or_throw<PrimType>())) {
+      return IntervalSet::Everything();
+    }
     PrimExpr min_value = value_set->HasLowerBound()
                              ? prim::cast(value_set->min_value, op->ty.as_or_throw<PrimType>())
                              : prim::neg_inf();

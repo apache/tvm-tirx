@@ -227,8 +227,10 @@ class ConstIntBoundAnalyzer::Impl final
       a = Dispatch(op->value);
     }
 
-    Entry b = Everything(op->ty.as_or_throw<PrimType>());
-    return Intersect(a, b);
+    PrimType to = op->ty.as_or_throw<PrimType>();
+    Entry b = Everything(to);
+    // The bound of the value holds for the result only if the cast keeps every value in it.
+    return CastKeepsValue(a.min_value, a.max_value, op->value.ty(), to) ? Intersect(a, b) : b;
   }
 
   /*!
