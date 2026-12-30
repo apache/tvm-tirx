@@ -843,6 +843,13 @@ def parse(
     """
     # Direct entry.parse callers need the same registered namespaces as public entry.
     _initialize()
+    # One JIT batch owns the builder for a fixed source and definition scope.
+    # Each invocation still creates fresh IR frames and specialization bindings.
+    builders = options.get("_jit_builders")
+    if builders is not None and source in builders:
+        root_name, build = builders[source]
+        with jit_support.use_specialization(root_name, options["_const_args"]):
+            return build()
     # - Recover source and explicit lexical/definition inputs.
     # - Collect source syntax facts on this invocation's freshly acquired AST.
     # - Rewrite syntax into a builder program and recompose its lexical bindings.
@@ -898,8 +905,10 @@ def parse(
             environment=namespace,
             result=result_name,
         )
-        # Important: do not retain _builder. Its globals and closures may keep
-        # values from the enclosing scope alive.
+        # Never keep builders on the template or in a global cache. A batch
+        # releases its temporary lexical captures even if construction fails.
+        if builders is not None:
+            builders[source] = (root_name, _builder)
         with jit_support.use_specialization(root_name, const_args):
             result = _builder()
         return result

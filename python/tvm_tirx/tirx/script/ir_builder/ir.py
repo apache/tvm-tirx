@@ -21,6 +21,7 @@ import functools
 import inspect
 import threading
 from collections.abc import Callable
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import tvm_ffi
@@ -55,6 +56,19 @@ _SCOPE_GLOBAL = MemoryScope("global")
 _SCOPE_LOCAL = MemoryScope("local")
 _SCOPE_SHARED = MemoryScope("shared")
 _SCOPE_SHARED_DYN = MemoryScope("shared.dyn")
+
+# Scoped launch operands belong to the active builder, including inlined JIT bodies.
+_launch_stream = ContextVar("tirx_launch_stream", default=None)
+
+
+@contextlib.contextmanager
+def _use_launch_stream(handle):
+    token = _launch_stream.set(handle)
+    try:
+        yield
+    finally:
+        _launch_stream.reset(token)
+
 
 # pylint: enable=unused-import
 

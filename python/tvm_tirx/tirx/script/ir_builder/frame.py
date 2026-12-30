@@ -28,4 +28,12 @@ class FunctionFrame(StmtFrame):
     @property
     def params(self):
         """The native declared parameters, shared with the resumed body."""
-        return self.args
+        positions = self.attrs.get("tirx.tensor_view_params")
+        if positions is None:
+            return self.args
+        from ..dispatch import TensorView
+
+        return [
+            TensorView._from_param(arg) if i in positions else arg
+            for i, arg in enumerate(self.args)
+        ]

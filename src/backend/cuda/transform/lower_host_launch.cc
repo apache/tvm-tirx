@@ -379,6 +379,14 @@ class WorkspacePlan : public StmtExprVisitor {
 
  private:
   int loop_depth_{0};
+  // An inlined handle parameter may alias the stream inherited from its caller.
+  // Track only direct immutable copies, never infer equality of distinct handles.
+  std::map<const VarObj*, Expr> stream_aliases_;
+
+  Expr ResolveStream(const Expr& value) const {
+    auto it = stream_aliases_.find(value.as<VarObj>());
+    return it == stream_aliases_.end() ? value : it->second;
+  }
 
   static bool IsNullStream(const Expr& stream) {
     auto* call = stream.as<CallObj>();
@@ -401,6 +409,9 @@ class WorkspacePlan : public StmtExprVisitor {
   }
 
   ffi::Optional<VisitInterrupt> Visit_(const BindObj* op) final {
+    if (op->var->ty.as<PtrTypeObj>() && (op->value.as<VarObj>() || IsNullStream(op->value))) {
+      stream_aliases_.emplace(op->var.get(), ResolveStream(op->value));
+    }
     auto* call = op->value.as<CallObj>();
     if (call && call->op.same_as(alloc_tensor_op())) {
       auto tensor = op->var.as_or_throw<TensorVar>();
@@ -443,7 +454,7 @@ class WorkspacePlan : public StmtExprVisitor {
     for (const auto& op : plan.operands) {
       if (op.field == tvm_cuda_launch::Field::kStream) {
         TVM_FFI_CHECK(op.index >= 0, ValueError) << "Expected a CUDA stream operand";
-        stream = call->args[split + op.index];
+        stream = ResolveStream(call->args[split + op.index]);
       }
     }
     for (size_t i = 0; i < call->args.size(); ++i) {

@@ -46,6 +46,16 @@
 namespace tvm {
 namespace tirx {
 
+/*! \brief Report a failed host precondition even when optional assertions are disabled. */
+inline Stmt Require(const PrimExpr& condition, StringImm kind, StringImm message) {
+  auto raise = Call(PrimType::Void(), call_extern_op(),
+                    {StringImm("TVMFFIErrorSetRaisedFromCStr"), kind, message},
+                    DictAttrs({{"c_header", ffi::String("tvm/ffi/c_api.h")}}));
+  return If(
+      prim::Not(condition),
+      SeqStmt({Evaluate(raise), Evaluate(Call(PrimType::Void(), throw_last_error_op(), {}))}));
+}
+
 /*! \brief Distinguish configured kernel launches from legacy packed calls. */
 inline bool IsConfiguredKernelCall(const CallObj* call) {
   const auto* attrs = call->attrs.as<CallFFIKernelAttr>();
@@ -95,8 +105,9 @@ inline PrimType APIType(const PrimType& t) {
  */
 Stmt ConvertSSA(Stmt stmt);
 
-/*! \brief Give each occurrence of a statement in this tree a distinct identity. */
-Stmt MakeStmtUnique(Stmt stmt);
+/*! \brief Give each statement occurrence a distinct identity. Copy even the first
+ * occurrence when inserting a tree that can also occur outside this subtree. */
+Stmt MakeStmtUnique(Stmt stmt, bool copy_all = false);
 
 }  // namespace tirx
 }  // namespace tvm

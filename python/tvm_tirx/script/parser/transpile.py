@@ -1487,6 +1487,20 @@ class IRBuilderTranspiler(ast.NodeTransformer):
         item, rest = node.items[0], node.items[1:]
         if isinstance(item.context_expr, ast.Call):
             key = self.module.prescan_ctx._match_special_func(item.context_expr.func)
+            if key in protocol_registry.WITH_BODY_BUILDER:
+                # with select(x, choices) as k: ...  ->  select(x, choices)(body)
+                # The builder supplies Python constants, not IR bindings.
+                if rest or item.optional_vars is None:
+                    self._raise_error(node, "Selection requires a single 'with ... as ...' item")
+                target = item.optional_vars
+                targets = target.elts if isinstance(target, ast.Tuple) else [target]
+                if not targets or any(not isinstance(t, ast.Name) for t in targets):
+                    self._raise_error(node, "Expected a name or tuple of names")
+                name = self.module.make_fresh_name("_case")
+                body = self._create_definition(name, self.transform_statements(node.body), node)
+                body.args.args = [ast.arg(t.id) for t in targets]
+                call = ast.Call(self.visit(item.context_expr), [ast.Name(name, ast.Load())], [])
+                return [body, ast.copy_location(ast.Expr(call), node)]
             syntax = protocol_registry.WITH_FRAME_SUGAR.get(key)
             if syntax is not None:
                 self._raise_error(

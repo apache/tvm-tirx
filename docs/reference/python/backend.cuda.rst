@@ -220,6 +220,11 @@ launch configuration. An explicit stream, including
 ``T.cuda.default_stream()``, wins. Nested scopes restore the outer stream.
 These scopes do not change the process or thread's active stream.
 
+An inlined ``@T.jit`` call inside ``T.dispatch`` also inherits the stream
+at its call site. Reusing the same specialization in a second scope uses
+that scope's stream. Calling ``.specialize()`` or ``.dispatch()`` to build a
+standalone function keeps its signature independent of the caller's stream.
+
 .. code-block:: python
 
    @T.function

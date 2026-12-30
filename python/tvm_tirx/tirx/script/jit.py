@@ -296,7 +296,26 @@ class JITFunction:
         self.constexpr_names: frozenset[str] = frozenset(constexpr_names)
         self.constexpr_defaults: dict[str, Any] = constexpr_defaults
         self.optional_names: frozenset[str] = frozenset(optional_names)
-        self._cache: dict[tuple[tuple[str, type, Any], ...], Function] = {}
+        self._cache: dict[tuple[bool, tuple[tuple[str, type, Any], ...]], Function] = {}
+
+    def dispatch(self, **choices: Any) -> Function:
+        """Build one checked host entry for a product of constexpr choices.
+
+        Specialized signatures must be distinguishable by tensor dtypes or
+        fixed dimensions. Use scoped T.dispatch for explicit policies.
+        """
+        from .dispatch import build_dispatch
+
+        return build_dispatch(self, choices)
+
+    def __call__(self, *args: Any, **const_args: Any) -> None:
+        """Emit a typed specialization in the current host builder."""
+        from .dispatch import emit_specialization
+        from .ir_builder.ir import _launch_stream
+
+        stream = _launch_stream.get()
+        func = self._specialize(const_args, scoped=stream is not None)
+        emit_specialization(func, args, () if stream is None else (stream,))
 
     def specialize(self, **const_args: Any) -> Function:
         """Build a Function by binding constexprs and absent optional params.
@@ -328,7 +347,13 @@ class JITFunction:
         no constexpr defaults exist. Selected None optional values retain parameters
         and skip their original annotations. Source and builder exceptions propagate unchanged.
         """
+        return self._specialize(const_args)
+
+    def _specialize(self, const_args, builders=None, *, scoped=False):
         from tvm_tirx.script.parser.entry import parse
+
+        from . import ir_builder as T
+        from .ir_builder.ir import _use_launch_stream
 
         specializable_names = self.constexpr_names | self.optional_names
         extra = const_args.keys() - specializable_names
@@ -358,8 +383,9 @@ class JITFunction:
             )
 
         try:
-            cache_key = tuple(
-                (name, type(value), value) for name, value in sorted(const_args.items())
+            cache_key = (
+                scoped,
+                tuple((name, type(value), value) for name, value in sorted(const_args.items())),
             )
             cached = self._cache.get(cache_key)
         except TypeError as err:
@@ -370,17 +396,33 @@ class JITFunction:
         if cached is not None:
             return cached
 
-        function = parse(
-            self.func,
-            self._closure_vars,
-            definition_scope=self._definition_scope,
-            root_function_kwargs={
-                "private": self.private,
-                "persistent": self.persistent,
-            },
-            _const_args=const_args,
-            check_well_formed=self.check_well_formed,
-        )
+        # An inlined template can inherit a stream, but the caller's variable must
+        # never escape into the cache. Bind a trailing formal at each call site.
+        # Standalone specializations always build with their own stream scope.
+        stream = T.handle() if scoped else None
+        with _use_launch_stream(stream):
+            function = parse(
+                self.func,
+                self._closure_vars,
+                definition_scope=self._definition_scope,
+                root_function_kwargs={
+                    "private": self.private,
+                    "persistent": self.persistent,
+                },
+                _const_args=const_args,
+                _jit_builders=builders,
+                check_well_formed=self.check_well_formed and not scoped,
+            )
+        if scoped:
+            function = Function(
+                [*function.params, stream],
+                function.body,
+                function.ret_type,
+                function.attrs,
+                function.loc,
+            )
+            if self.check_well_formed:
+                T.check_well_formed_(function)
         setattr(function, "__name__", self.func.__name__)
         self._cache[cache_key] = function
         return function

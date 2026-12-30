@@ -57,6 +57,9 @@ DEFINITION_KIND: dict[str, DefinitionKind] = {}
 # Explicit control frames with a required source-language statement form.
 WITH_FRAME_SUGAR: dict[str, str] = {}
 
+# Region builders which invoke a scoped body once per compile-time choice.
+WITH_BODY_BUILDER: set[str] = set()
+
 
 def register_scalar_annotation(
     namespace_path: str,

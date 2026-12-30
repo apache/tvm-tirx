@@ -30,6 +30,7 @@ Classes
    :toctree: generated/
 
    Optional
+   TensorView
    LetAnnotation
 
 .. list-table::
@@ -547,6 +548,7 @@ Functions
    inline
    macro
    jit
+   dispatch
 
 .. list-table::
    :header-rows: 1

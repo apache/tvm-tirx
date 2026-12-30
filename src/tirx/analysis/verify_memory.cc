@@ -125,7 +125,8 @@ class MemoryAccessVerifier final : public StmtExprVisitor {
   }
   //@}
 
-  /// Resolve decl_tensor(tensor_data_ptr(X)) views of a tensor to their base X.
+  /// Follow both typed views and borrowed DLTensor data projections. Never
+  /// attribute a shape or stride load to the tensor's device storage.
   const VarObj* ResolveTensorView(const VarObj* V) const {
     while (true) {
       auto it = defs_.find(V);
@@ -133,7 +134,24 @@ class MemoryAccessVerifier final : public StmtExprVisitor {
       const CallObj* decl = it->second.as<const CallObj>();
       if (!decl || !decl->op.same_as(tirx::decl_tensor_op()) || decl->args.empty()) return V;
       const CallObj* data = decl->args[0].as<const CallObj>();
-      if (!data || !data->op.same_as(tirx::tensor_data_ptr_op()) || data->args.empty()) return V;
+      if (data && data->op.same_as(tirx::reinterpret_op())) {
+        data = data->args[0].as<CallObj>();
+      }
+      if (!data || data->args.empty()) return V;
+      if (data->op.same_as(tirx::abi_field_get_op())) {
+        const auto* kind = data->args[2].as<IntImmObj>();
+        if (!kind || kind->value != tirx::kDLTensorData) return V;
+        const auto* handle = data->args[0].as<VarObj>();
+        if (auto views = func_->GetAttr(attr::kTensorViewParams)) {
+          for (int64_t i : *views) {
+            if (i >= 0 && static_cast<size_t>(i) < func_->params.size() &&
+                handle == func_->params[i].get())
+              return handle;
+          }
+        }
+        return V;
+      }
+      if (!data->op.same_as(tirx::tensor_data_ptr_op())) return V;
       const VarObj* base = data->args[0].as<VarObj>();
       if (!base) return V;
       V = base;
@@ -144,7 +162,7 @@ class MemoryAccessVerifier final : public StmtExprVisitor {
   bool IsFromFunctionArgs(const VarObj* var) const {
     const VarObj* V = ResolveTensorView(var);
     for (const Var& param : func_->params) {
-      if (param->ty.as<TensorTypeObj>() && V == param.get()) return true;
+      if ((param->ty.as<TensorTypeObj>() || V != var) && V == param.get()) return true;
     }
 
     while (true) {

@@ -24,6 +24,7 @@
 #include <tvm/backend/cuda/attr.h>
 #include <tvm/ffi/cast.h>
 #include <tvm/ffi/extra/structural_equal.h>
+#include <tvm/ffi/extra/structural_hash.h>
 #include <tvm/ffi/extra/structural_mutate.h>
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
@@ -47,6 +48,7 @@
 #include <tvm/tirx/transform.h>
 
 #include <optional>
+#include <unordered_map>
 
 #include "../../runtime/metadata.h"
 #include "ir_utils.h"
@@ -107,7 +109,8 @@ Function AnnotateDeviceRegionsForSplit(Function func) {
 
 // Launch operands belong to the host region, independently of device captures.
 Stmt MakeCudaKernelLaunch(const GlobalVar& symbol, Function* func, ffi::Array<Expr> args,
-                          const RegionStmtObj* region);
+                          const RegionStmtObj* region,
+                          const std::function<GlobalVar(Function)>& intern);
 
 // Host/device function extraction
 
@@ -244,9 +247,18 @@ class HostDeviceSplitter : public StmtExprMutator {
     }
     GlobalVar kernel_symbol_global = var_supply_();
     if (region->attrs->dict.count(tvm::backend::cuda::attr::kLaunchFields.name)) {
-      Stmt launch = MakeCudaKernelLaunch(kernel_symbol_global, &device_func, call_args, region);
-      (*device_mod_)->Add(kernel_symbol_global, device_func);
-      return launch;
+      // Compare fully configured kernels before assigning their external names.
+      // Each launch keeps its own grid, dynamic shared memory, stream and arguments.
+      auto intern = [&](Function kernel) {
+        auto [it, inserted] = kernels_.emplace(kernel, kernel_symbol_global);
+        if (inserted) {
+          (*device_mod_)
+              ->Add(kernel_symbol_global, WithAttr(std::move(kernel), tvm::attr::kGlobalSymbol.name,
+                                                   kernel_symbol_global->name_hint));
+        }
+        return it->second;
+      };
+      return MakeCudaKernelLaunch(kernel_symbol_global, &device_func, call_args, region, intern);
     }
     (*device_mod_)->Add(kernel_symbol_global, device_func);
     if (can_propagate_errors) {
@@ -263,6 +275,8 @@ class HostDeviceSplitter : public StmtExprMutator {
     }
   }
 
+  // Intern only generated kernels of the current host, never user-defined symbols.
+  std::unordered_map<Function, GlobalVar, ffi::StructuralHash, ffi::StructuralEqual> kernels_;
   // target ir module
   IRModule* device_mod_;
   // Generate new GlobalVar for the kernel
@@ -554,7 +568,8 @@ class GlobalVarCallCollector : public StmtExprVisitor {
 }  // namespace
 
 Stmt MakeCudaKernelLaunch(const GlobalVar& symbol, Function* func, ffi::Array<Expr> args,
-                          const RegionStmtObj* region) {
+                          const RegionStmtObj* region,
+                          const std::function<GlobalVar(Function)>& intern) {
   auto fields = region->attrs->dict.at(tvm::backend::cuda::attr::kLaunchFields.name)
                     .as_or_throw<ffi::Array<ffi::String>>();
   ffi::Array<Expr> values = region->args;
@@ -613,7 +628,6 @@ Stmt MakeCudaKernelLaunch(const GlobalVar& symbol, Function* func, ffi::Array<Ex
   }
   *func = WithAttrs(std::move(*func),
                     {{tvm::attr::kCallingConv.name, tvm::CallingConv::kDeviceKernelLaunch},
-                     {tvm::attr::kGlobalSymbol.name, symbol->name_hint},
                      {tvm::backend::cuda::attr::kLaunchFields.name, fields},
                      {tvm::backend::cuda::attr::kKernelAttrs.name, kernel_attrs},
                      {tvm::backend::cuda::attr::kLaunchDimensions.name, dimensions}});
@@ -621,7 +635,8 @@ Stmt MakeCudaKernelLaunch(const GlobalVar& symbol, Function* func, ffi::Array<Ex
   attrs->launch_fields = fields;
   attrs->kernel_attrs = kernel_attrs;
   attrs->num_kernel_args = args.size();
-  ffi::Array<Expr> call_args{StringImm(symbol->name_hint)};
+  auto canonical = intern(*func);
+  ffi::Array<Expr> call_args{StringImm(canonical->name_hint)};
   call_args.insert(call_args.end(), args.begin(), args.end());
   call_args.insert(call_args.end(), values.begin(), values.end());
   host_stmts.push_back(
