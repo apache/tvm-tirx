@@ -133,12 +133,8 @@ class ManagedLocalLastUse : public StmtExprVisitor {
     std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> managed_local_vars;
   };
 
-  // Validate the declared object type and register managed definitions in the current scope.
+  // Register managed definitions in the current scope.
   bool CheckAndRecordManagedType(const Type& type, ffi::Optional<Var> definition = std::nullopt) {
-    if (auto object = type.as<ObjectTypeObj>()) {
-      TVM_FFI_CHECK(object->type_key == "ffi.Object", TypeError)
-          << "Managed packed ABI supports only declared ffi.Object, not " << object->type_key;
-    }
     bool managed = type.as<AnyTypeObj>() || type.as<ObjectTypeObj>();
     if (managed && definition) {
       scopes_.Current().managed_local_vars.insert(definition.value());
@@ -715,23 +711,16 @@ class ABIRewriter : public StmtExprMutator {
                           const Type& type) {
     // A packed callee always writes TVMFFIAny. Typed results are checked while
     // that Any slot still owns the result, then moved into their object slot.
-    bool object = type.as<ObjectTypeObj>();
+    const auto* object = type.as<ObjectTypeObj>();
     int64_t index = object ? any_frame_.AllocSlot() : binding;
     body.push_back(Evaluate(EmitPackedCall(call, PrimType::Void(), &any_frame_.data, index)));
     if (!object) {
       return;
     }
-    // Generic ffi.Object accepts every concrete object tag, but never null.
-    // Keep this check active even when optional assertions are disabled.
     auto tag = Call(PrimType::Int(32), abi_field_get_op(),
                     {any_frame_.data, IntImm::Int32(index), IntImm::Int32(kTVMFFIAnyTypeIndex)})
                    .as_or_throw<PrimExpr>();
-    body.push_back(If(
-        tag < IntImm::Int32(kTVMFFIStaticObjectBegin),
-        SeqStmt({Evaluate(Call(PrimType::Void(), call_extern_op(),
-                               {StringImm("TVMFFIErrorSetRaisedFromCStr"), StringImm("TypeError"),
-                                StringImm("Expected non-null ffi.Object")})),
-                 Evaluate(Call(PrimType::Void(), throw_last_error_op(), {}))})));
+    body.push_back(CheckObjectType(tag, object));
     Expr checked_value =
         Call(type, abi_field_get_op(),
              {any_frame_.data, IntImm::Int32(index), IntImm::Int32(kTVMFFIAnyUnionValue)});

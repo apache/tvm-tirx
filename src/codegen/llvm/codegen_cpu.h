@@ -122,6 +122,8 @@ class CodeGenCPU : public CodeGenLLVM {
   llvm::Function* managed_frame_function_ = nullptr;
   // Module-local helper that releases the frames while preserving the raised error.
   llvm::Function* managed_cleanup_ = nullptr;
+  // Module-local helper that tests a type index against a type table entry.
+  llvm::Function* is_object_instance_ = nullptr;
 
   llvm::Constant* ManagedNone();
   llvm::Value* CreateIntrinAllocManagedFrame(const CallObj* op);
@@ -130,6 +132,8 @@ class CodeGenCPU : public CodeGenLLVM {
   llvm::Value* CreateIntrinDropAnySlot(const CallObj* op);
   llvm::Value* CreateConditionalDecRef(llvm::Value* object, llvm::Value* present);
   void EmitManagedErrorCleanup(llvm::Value* scratch_result = nullptr);
+  llvm::Value* CreateIntrinIsObjectInstance(const CallObj* op);
+  llvm::Function* CreateTypeInfoInit(const std::string& type_key, llvm::StructType* byte_array);
 
   // the parallel group information
   struct ParallelEnv {

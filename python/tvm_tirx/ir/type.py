@@ -256,13 +256,27 @@ class FuncType(Type):
         )
 
 
+def _object_class_to_type(value):
+    """Map a registered FFI object class to its ObjectType; return other values unchanged."""
+    if value is tvm_ffi.Object:
+        return ObjectType()
+    if (
+        isinstance(value, type)
+        and issubclass(value, tvm_ffi.Object)
+        and not issubclass(value, Type)
+    ):
+        return ObjectType(value.__tvm_ffi_type_info__.type_key)
+    return value
+
+
 def _normalize_type(value) -> Type:
     """Normalize supported explicit type arguments without invoking arbitrary factories.
 
-    Bare concrete Type classes denote their nullary instances. Primitive dtype
-    strings become PrimType values without constructing a variable or requiring
-    a builder frame.
+    Bare concrete Type classes denote their nullary instances, and registered FFI
+    object classes denote their ObjectType. Primitive dtype strings become PrimType
+    values without constructing a variable or requiring a builder frame.
     """
+    value = _object_class_to_type(value)
     if isinstance(value, Type):
         return value
     if isinstance(value, type) and issubclass(value, Type) and value is not Type:

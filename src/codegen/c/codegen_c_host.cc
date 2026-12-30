@@ -51,6 +51,7 @@ void CodeGenCHost::Init(bool output_ssa, bool emit_asserts, bool emit_fwd_func_d
   emit_asserts_ = emit_asserts;
   emit_fwd_func_decl_ = emit_fwd_func_decl;
   packed_globals_.clear();
+  object_types_.clear();
   static_handles_.clear();
   byte_constants_.clear();
   has_dtor_marker_ = false;
@@ -73,9 +74,11 @@ void CodeGenCHost::InitFuncState(const Function& func) {
   // Keep parameters and locals from shadowing a handle or callback emitted for a prior function.
   for (const auto& [_, name] : static_handles_) name_supply_->ReserveName(name);
   for (const auto& [_, name] : byte_constants_) name_supply_->ReserveName(name);
-  for (const auto& [_, names] : packed_globals_) {
-    name_supply_->ReserveName(names.handle);
-    name_supply_->ReserveName(names.initializer);
+  for (const auto* globals : {&packed_globals_, &object_types_}) {
+    for (const auto& [_, names] : *globals) {
+      name_supply_->ReserveName(names.handle);
+      name_supply_->ReserveName(names.initializer);
+    }
   }
 }
 
@@ -348,6 +351,39 @@ std::string CodeGenCHost::PrintGetFuncFromBackend(const std::string& func_name) 
   return names.handle;
 }
 
+void CodeGenCHost::PrintIsObjectInstance(const CallObj* op, std::ostream& os) {
+  std::string type_key = op->args[0].as_or_throw<StringImm>()->value;
+  if (object_types_.empty()) {
+    // A parent is registered before its subclasses, so its type index is smaller.
+    decl_stream
+        << R"(static bool __tvm_is_object_instance(int32_t type_index, const void* type_info) {
+  const TVMFFITypeInfo* expected = (const TVMFFITypeInfo*)type_info;
+  if (type_index <= expected->type_index) return type_index == expected->type_index;
+  const TVMFFITypeInfo* actual = TVMFFIGetTypeInfo(type_index);
+  return actual->type_depth > expected->type_depth &&
+         actual->type_ancestors[expected->type_depth] == expected;
+}
+)";
+  }
+  auto [it, inserted] = object_types_.try_emplace(type_key);
+  PackedGlobalNames& names = it->second;
+  if (inserted) {
+    names.handle = FreshGlobal(type_key + "_type_info");
+    names.initializer = FreshGlobal(names.handle + "_init");
+    decl_stream << "static void* " << names.handle << " = NULL;\n";
+    decl_stream << "static int " << names.initializer << "(void** result) {\n"
+                << "  TVMFFIByteArray key = {";
+    PrintEscapedCString(type_key, decl_stream);
+    decl_stream << ", " << type_key.size() << "};\n"
+                << "  int32_t type_index;\n"
+                << "  int status = TVMFFITypeKeyToIndex(&key, &type_index);\n"
+                << "  if (status == 0) *result = (void*)TVMFFIGetTypeInfo(type_index);\n"
+                << "  return status;\n}\n";
+  }
+  CheckRuntimeStatus("TVMFFIHandleInitOnce(&" + names.handle + ", " + names.initializer + ")");
+  os << "__tvm_is_object_instance(" << PrintExpr(op->args[1]) << ", " << names.handle << ")";
+}
+
 void CodeGenCHost::PrintCallPacked(const CallObj* op, std::ostream& os) {
   auto name = op->args[0].as_or_throw<StringImm>()->value;
   int64_t begin = op->args[2].as_or_throw<IntImm>()->value.as<int64_t>().value();
@@ -527,6 +563,7 @@ void CodeGenCHost::Dispatch_(const CallObj* op, std::ostream& os) {  // NOLINT(*
   if (op->op.same_as(tirx::retain_any_slot_op())) return EmitRetainAnySlot(op, os);
   if (op->op.same_as(tirx::drop_object_slot_op())) return EmitDropObjectSlot(op, os);
   if (op->op.same_as(tirx::drop_any_slot_op())) return EmitDropAnySlot(op, os);
+  if (op->op.same_as(tirx::is_object_instance_op())) return PrintIsObjectInstance(op, os);
 
   if (op->op.same_as(tirx::stack_alloca_op())) {
     std::string stack_name = name_supply_->FreshName("stack");

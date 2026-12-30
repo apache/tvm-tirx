@@ -163,6 +163,19 @@ TVM_TIRX_DLL const Op& drop_object_slot_op();
 TVM_TIRX_DLL const Op& drop_any_slot_op();
 
 /*!
+ * \brief Check whether a runtime type index names an object class or one of its subclasses.
+ *
+ * Type indices of dynamic classes differ between processes, so the generated code looks up
+ * the type key on first use and caches the result. An unregistered key propagates an error
+ * through the function's status ABI with full frame cleanup.
+ *
+ * Arguments, in order:
+ * - args[0]: expected_type_key, StringImm key of the expected class.
+ * - args[1]: type_index, Type index stored in a TVMFFIAny or an object header.
+ */
+TVM_TIRX_DLL const Op& is_object_instance_op();
+
+/*!
  * \brief Promote a borrowed Any value or string literal into the empty slot ptr[index].
  * Ptr addresses a live Any array; index is an in-bounds element index. The
  * destination must contain valid None and be owned by the caller or a cleanup frame.

@@ -355,8 +355,9 @@ class LetAnnotation:
             if isinstance(self.type_spec, ir.Var):
                 return self.type_spec  # Already a Var (e.g. T.handle(...))
             elif isinstance(self.type_spec, Type) or (
-                isinstance(self.type_spec, type) and issubclass(self.type_spec, Type)
+                isinstance(self.type_spec, type) and issubclass(self.type_spec, tvm_ffi.Object)
             ):
+                # Covers IR types and registered FFI classes, e.g. T.let[Pair].
                 return Var("", _normalize_type(self.type_spec))
             elif callable(self.type_spec):
                 return self.type_spec()

@@ -1172,6 +1172,115 @@ void CodeGenCPU::EmitManagedErrorCleanup(llvm::Value* scratch_result) {
   }
 }
 
+llvm::Function* CodeGenCPU::CreateTypeInfoInit(const std::string& type_key,
+                                               llvm::StructType* byte_array) {
+  // Generate the equivalent of:
+  //
+  //   static int __tvm_type_info_init.<type_key>(void** result) {
+  //     TVMFFIByteArray key = {"<type_key>", <size>};
+  //     int32_t type_index;
+  //     int status = TVMFFITypeKeyToIndex(&key, &type_index);
+  //     if (status == 0) *result = (void*)TVMFFIGetTypeInfo(type_index);
+  //     return status;
+  //   }
+  auto* ctx = llvm_target_->GetContext();
+  auto* init =
+      llvm::Function::Create(ftype_tvm_ffi_handle_init_callback_, llvm::Function::InternalLinkage,
+                             "__tvm_type_info_init." + type_key, module_.get());
+  SetTargetAttributes(init);
+  llvm::IRBuilder<> b(llvm::BasicBlock::Create(*ctx, "entry", init));
+  auto* key = new llvm::GlobalVariable(
+      *module_, byte_array, true, llvm::GlobalValue::PrivateLinkage,
+      llvm::ConstantStruct::get(
+          byte_array, {GetConstString(type_key),
+                       llvm::ConstantInt::get(byte_array->getElementType(1), type_key.size())}),
+      ".type_key");
+  auto* type_index = b.CreateAlloca(t_int32_);
+  auto* status = b.CreateCall(
+      module_->getOrInsertFunction("TVMFFITypeKeyToIndex", t_int_, t_void_p_, t_void_p_),
+      {key, type_index});
+  auto* found = llvm::BasicBlock::Create(*ctx, "found", init);
+  auto* end = llvm::BasicBlock::Create(*ctx, "end", init);
+  b.CreateCondBr(b.CreateIsNull(status), found, end);
+  b.SetInsertPoint(found);
+  b.CreateStore(b.CreateCall(module_->getOrInsertFunction("TVMFFIGetTypeInfo", t_void_p_, t_int32_),
+                             {b.CreateLoad(t_int32_, type_index)}),
+                &*init->arg_begin());
+  b.CreateBr(end);
+  b.SetInsertPoint(end);
+  b.CreateRet(status);
+  return init;
+}
+
+llvm::Value* CodeGenCPU::CreateIntrinIsObjectInstance(const CallObj* op) {
+  auto* ctx = llvm_target_->GetContext();
+  // Defined in include/tvm/ffi/c_api.h:
+  // typedef struct { const char* data; size_t size; } TVMFFIByteArray;
+  auto* byte_array = llvm::StructType::get(t_void_p_, data_layout_->getIntPtrType(*ctx));
+  if (!is_object_instance_) {
+    // Emit one internal helper per module, equivalent to:
+    //
+    // static bool is_object_instance(int32_t type_index, const TVMFFITypeInfo* expected) {
+    //   if (type_index <= expected->type_index) return type_index == expected->type_index;
+    //   const TVMFFITypeInfo* actual = TVMFFIGetTypeInfo(type_index);
+    //   return actual->type_depth > expected->type_depth &&
+    //          actual->type_ancestors[expected->type_depth] == expected;
+    // }
+    //
+    // A parent is registered before its subclasses, so its type index is smaller.
+    auto* type = llvm::FunctionType::get(t_int1_, {t_int32_, t_void_p_}, false);
+    is_object_instance_ = llvm::Function::Create(type, llvm::Function::InternalLinkage,
+                                                 "__tvm_is_object_instance", module_.get());
+    SetTargetAttributes(is_object_instance_);
+    // Leading fields of TVMFFITypeInfo: type_index, type_depth, type_key, type_ancestors.
+    auto* type_info = llvm::StructType::get(t_int32_, t_int32_, byte_array, t_void_p_);
+    llvm::Value* type_index = is_object_instance_->getArg(0);
+    llvm::Value* expected = is_object_instance_->getArg(1);
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(*ctx, "entry", is_object_instance_));
+    auto field = [&](llvm::Value* info, unsigned index) {
+      return b.CreateLoad(type_info->getElementType(index),
+                          b.CreateStructGEP(type_info, info, index));
+    };
+    auto* exact = llvm::BasicBlock::Create(*ctx, "exact", is_object_instance_);
+    auto* derived = llvm::BasicBlock::Create(*ctx, "derived", is_object_instance_);
+    auto* deeper = llvm::BasicBlock::Create(*ctx, "deeper", is_object_instance_);
+    auto* unrelated = llvm::BasicBlock::Create(*ctx, "unrelated", is_object_instance_);
+    auto* expected_index = field(expected, 0);
+    b.CreateCondBr(b.CreateICmpSLE(type_index, expected_index), exact, derived);
+    b.SetInsertPoint(exact);
+    b.CreateRet(b.CreateICmpEQ(type_index, expected_index));
+    b.SetInsertPoint(derived);
+    auto* actual = b.CreateCall(
+        module_->getOrInsertFunction("TVMFFIGetTypeInfo", t_void_p_, t_int32_), {type_index});
+    auto* depth = field(expected, 1);
+    b.CreateCondBr(b.CreateICmpSGT(field(actual, 1), depth), deeper, unrelated);
+    b.SetInsertPoint(deeper);
+    auto* ancestor =
+        b.CreateLoad(t_void_p_, b.CreateInBoundsGEP(t_void_p_, field(actual, 3), depth));
+    b.CreateRet(b.CreateICmpEQ(ancestor, expected));
+    b.SetInsertPoint(unrelated);
+    b.CreateRet(b.getFalse());
+  }
+  // Generate the equivalent of:
+  //
+  //   static void* type_info = NULL;  // one per type key
+  //   int status = TVMFFIHandleInitOnce(&type_info, __tvm_type_info_init.<type_key>);
+  //   if (status != 0) return status;
+  //   is_object_instance(type_index, type_info)
+  std::string type_key = op->args[0].as_or_throw<StringImm>()->value;
+  auto& handle = static_handles_["__tvm_type_info." + type_key];
+  llvm::Function* init = module_->getFunction("__tvm_type_info_init." + type_key);
+  if (!handle) {
+    handle = CreateStaticHandle();
+    init = CreateTypeInfoInit(type_key, byte_array);
+  }
+  auto init_once =
+      llvm::FunctionCallee(ftype_tvm_ffi_handle_init_once_, RuntimeTVMFFIHandleInitOnce());
+  CheckCallSuccess(builder_->CreateCall(init_once, {handle, init}));
+  return builder_->CreateCall(is_object_instance_,
+                              {MakeValue(op->args[1]), builder_->CreateLoad(t_void_p_, handle)});
+}
+
 void CodeGenCPU::Dispatch_(const BindObj* op) {
   if (op->var->ty.as<AnyTypeObj>() || op->var->ty.as<ObjectTypeObj>()) {
     // Borrowed aggregate SSA values have no primitive DWARF type. Their storage
@@ -1294,6 +1403,7 @@ llvm::Value* CodeGenCPU::CreateIntrinsic(const CallObj* op) {
   if (op->op.same_as(tirx::retain_any_slot_op())) return CreateIntrinRetainAnySlot(op);
   if (op->op.same_as(tirx::drop_object_slot_op())) return CreateIntrinDropObjectSlot(op);
   if (op->op.same_as(tirx::drop_any_slot_op())) return CreateIntrinDropAnySlot(op);
+  if (op->op.same_as(tirx::is_object_instance_op())) return CreateIntrinIsObjectInstance(op);
   const ffi::Array<Expr>& args = op->args;
   if (op->op.same_as(tirx::call_packed_lowered_op())) {
     return CreateCallPacked(op);

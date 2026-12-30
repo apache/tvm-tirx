@@ -89,6 +89,14 @@ inline PrimType APIType(const PrimType& t) {
 }
 
 /*!
+ * \brief Raise a TypeError unless a value is a non-null instance of an object type.
+ * \param type_index The runtime type index of the value.
+ * \param type The declared type, which also accepts its subclasses.
+ * \return The check, which stays active when optional assertions are disabled.
+ */
+Stmt CheckObjectType(const PrimExpr& type_index, const ObjectTypeObj* type);
+
+/*!
  * \brief Convert a IR node to be SSA form.
  * \param stmt The source statement to be converted.
  * \return The converted form.

@@ -15,9 +15,12 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from typing import Any
+
 import numpy as np
 import pytest
 import tvm_ffi
+from tvm_ffi.dataclasses import py_class
 
 import tvm_tirx
 import tvm_tirx.testing
@@ -190,6 +193,75 @@ def test_chained_any_results_from_global_functions(target):
     finally:
         tvm_ffi.registry.remove_global_func("test.ffi_chain_next")
         tvm_ffi.registry.remove_global_func("test.ffi_chain_source")
+
+
+@py_class("test.ObjectPair")
+class ObjectPair(tvm_ffi.Object):
+    first: Any
+    second: Any
+
+
+@py_class("test.ObjectTriple")
+class ObjectTriple(ObjectPair):
+    third: Any
+
+
+@py_class("test.ObjectSibling")
+class ObjectSibling(tvm_ffi.Object):
+    value: Any
+
+
+@pytest.mark.parametrize("target", ["c", "llvm"])
+def test_concrete_object_types(target):
+    if target != "c" and not tvm_tirx.testing.device_enabled(target):
+        pytest.skip(f"{target} not enabled")
+
+    @T.function
+    def make_pair(x: tvm_ffi.Object, y: ObjectPair) -> ObjectPair:
+        p: T.let[ObjectPair] = T.call_packed(
+            "test.make_object_pair", x, y, ty=T.Object("test.ObjectPair")
+        )
+        return p
+
+    @T.function
+    def upcast(x: ObjectTriple) -> ObjectPair:
+        return x
+
+    result = None
+
+    @tvm_ffi.register_global_func("test.make_object_pair")
+    def make_object_pair(x, y):
+        return ObjectPair(x, y) if result is None else result
+
+    try:
+        exe = tvm_tirx.compile(
+            tvm_tirx.IRModule({"make_pair": make_pair, "upcast": upcast}), target=target
+        )
+        x, pair, triple = tvm_ffi.convert([1]), ObjectPair(1, 2), ObjectTriple(1, 2, 3)
+        sibling = ObjectSibling(1)
+        for y in (pair, triple):
+            made = exe["make_pair"](x, y)
+            assert type(made) is ObjectPair
+            assert made.first.same_as(x) and made.second.same_as(y)
+        assert exe["upcast"](triple).same_as(triple)
+        values = (x, pair, triple, sibling)
+        counts = [tvm_tirx.testing.object_use_count(value) for value in values]
+        for y in (sibling, x, None, 1, "text"):
+            with pytest.raises(TypeError, match=r"Expected non-null test\.ObjectPair"):
+                exe["make_pair"](x, y)
+        with pytest.raises(TypeError, match=r"Expected non-null test\.ObjectTriple"):
+            exe["upcast"](pair)
+        # A packed function may return any value, so its result is checked too.
+        for result, valid in ((triple, True), (sibling, False), (7, False)):
+            if valid:
+                assert exe["make_pair"](x, pair).same_as(result)
+            else:
+                with pytest.raises(TypeError, match=r"Expected non-null test\.ObjectPair"):
+                    exe["make_pair"](x, pair)
+        result = None
+        assert [tvm_tirx.testing.object_use_count(value) for value in values] == counts
+    finally:
+        tvm_ffi.registry.remove_global_func("test.make_object_pair")
 
 
 @pytest.mark.parametrize("target", ["c", "llvm"])

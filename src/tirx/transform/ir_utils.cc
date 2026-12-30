@@ -33,6 +33,8 @@
 #include <tvm/tirx/analysis.h>
 #include <tvm/tirx/function.h>
 #include <tvm/tirx/layout.h>
+#include <tvm/tirx/op/abi.h>
+#include <tvm/tirx/op/memory.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
@@ -45,6 +47,22 @@
 namespace tvm {
 namespace tirx {
 using namespace tvm::prim;
+
+Stmt CheckObjectType(const PrimExpr& type_index, const ObjectTypeObj* type) {
+  // Every object is an ffi.Object, so the root class needs no type table lookup.
+  PrimExpr mismatch = type_index < IntImm::Int32(kTVMFFIStaticObjectBegin);
+  if (type->type_key != "ffi.Object") {
+    mismatch =
+        !Call(PrimType::Bool(), is_object_instance_op(), {StringImm(type->type_key), type_index})
+             .as_or_throw<PrimExpr>();
+  }
+  return If(
+      mismatch,
+      SeqStmt({Evaluate(Call(PrimType::Void(), call_extern_op(),
+                             {StringImm("TVMFFIErrorSetRaisedFromCStr"), StringImm("TypeError"),
+                              StringImm("Expected non-null " + type->type_key)})),
+               Evaluate(Call(PrimType::Void(), throw_last_error_op(), {}))}));
+}
 
 namespace {
 // Rebuild changed comparisons with the usual PrimExpr operators. This folds
