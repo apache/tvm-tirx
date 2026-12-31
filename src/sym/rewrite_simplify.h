@@ -229,6 +229,10 @@ class RewriteSimplifier::Impl : public SimplifierBase {
   PrimExpr ApplyRewriteRules(prim::Not node, InplaceMode inplace_mode);
 
  private:
+  // SimplifierBase::Mutate_ of a Select or if_then_else, which keeps the result for the query.
+  template <typename TNode>
+  Expr MutateConditional(const TNode* op);
+
   // Whether x >= val
   bool CanProveGreaterEqual(const PrimExpr& x, int64_t val) {
     return analyzer_->CanProveGreaterEqual(x, val);
