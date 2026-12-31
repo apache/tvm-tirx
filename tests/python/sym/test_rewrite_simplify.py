@@ -202,7 +202,9 @@ class TestVector(BaseCompare):
         ),
         TestCase(
             tvm_tirx.ir.prim.vector_expr.Broadcast(0.0, 4) * x,
-            tvm_tirx.ir.prim.vector_expr.Broadcast(0.0, 4),
+            tvm_tirx.ir.prim.vector_expr.Broadcast(
+                tirx.const(0.0, "float32") * x.astype("float32"), 4
+            ),
         ),
         ## DivMod rules
         # trunc div

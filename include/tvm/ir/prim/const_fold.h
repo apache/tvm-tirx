@@ -237,14 +237,16 @@ inline ffi::Optional<PrimExpr> TryConstFold<prim::Mul>(PrimExpr a, PrimExpr b) {
       } else if (result_ty.bits() == 64) {
         return FloatImm(result_ty, fa->value * fb->value);
       }
+      // Other widths: 0 * c is exactly +-0 or NaN, so evaluate it instead of returning 0.
+      if (fa->value == 0 || fb->value == 0) {
+        return FloatImm(result_ty, fa->value * fb->value);
+      }
     }
     if (fa) {
       if (fa->value == 1) return b;
-      if (fa->value == 0) return a;
     }
     if (fb) {
       if (fb->value == 1) return a;
-      if (fb->value == 0) return b;
     }
   });
   return std::nullopt;
@@ -280,8 +282,9 @@ inline ffi::Optional<PrimExpr> TryConstFold<prim::Div>(PrimExpr a, PrimExpr b) {
       } else if (result_ty.bits() == 64) {
         return FloatImm(result_ty, fa->value / fb->value);
       }
+      // Other widths: 0 / c is exactly +-0 or NaN, so evaluate it instead of returning 0.
+      if (fa->value == 0) return FloatImm(result_ty, fa->value / fb->value);
     }
-    if (fa && fa->value == 0) return a;
     if (fb) {
       if (fb->value == 1) return a;
       TVM_FFI_ICHECK_NE(fb->value, 0) << "Divide by zero";

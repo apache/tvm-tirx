@@ -81,6 +81,15 @@ def test_const_fold_float_signed_zero():
     assert (i + 0).same_as(i)
 
 
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32", "float64"])
+def test_float_zero_does_not_fold_with_variable(dtype):
+    x = tvm_tirx.tirx.Var("x", dtype)
+    zero = tvm_tirx.tirx.const(0.0, dtype)
+    assert isinstance(zero / x, tvm_tirx.tirx.Div)
+    assert isinstance(x * zero, tvm_tirx.tirx.Mul)
+    assert isinstance(zero * x, tvm_tirx.tirx.Mul)
+
+
 def test_const_fold3():
     # Test that using ints with logic operations is forbidden
     x = tvm_tirx.tirx.Var("x", "int32")
