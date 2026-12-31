@@ -49,3 +49,49 @@ def test_fp8_float32_roundtrip(dtype):
     ]
     tvm_tirx.compile(roundtrip, target="llvm")(*tensors)
     np.testing.assert_equal(tensors[2].numpy(), source.astype("float32").astype(np_dtype))
+
+
+@pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e4m3fnuz", "float8_e5m2fnuz"])
+@pytest.mark.parametrize("lanes", [1, 4])
+def test_fp8_decode_all_bytes(dtype, lanes):
+    if not tvm_tirx.testing.device_enabled("llvm"):
+        pytest.skip("LLVM is not enabled")
+    np_dtype = getattr(pytest.importorskip("ml_dtypes"), dtype)
+
+    @T.function
+    def decode(A: T.Tensor((256,), dtype), B: T.Tensor((256,), "float32")):
+        for i in range(256 // lanes):
+            for j in T.vectorized(lanes):
+                B[i * lanes + j] = A[i * lanes + j]
+
+    source = np.arange(256, dtype="uint8").view(np_dtype)
+    result = tvm_tirx.runtime.tensor(np.empty(256, dtype="float32"))
+    tvm_tirx.compile(decode, target="llvm")(tvm_tirx.runtime.tensor(source), result)
+    expected = source.astype("float32")
+    actual = result.numpy()
+    np.testing.assert_array_equal(actual, expected)
+    zeros = expected == 0
+    np.testing.assert_array_equal(np.signbit(actual[zeros]), np.signbit(expected[zeros]))
+
+
+@pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e4m3fnuz", "float8_e5m2fnuz"])
+@pytest.mark.parametrize("lanes", [1, 4])
+def test_fp8_encode_from_binary16_values(dtype, lanes):
+    if not tvm_tirx.testing.device_enabled("llvm"):
+        pytest.skip("LLVM is not enabled")
+    np_dtype = getattr(pytest.importorskip("ml_dtypes"), dtype)
+
+    @T.function
+    def encode(A: T.Tensor((65536,), "float32"), B: T.Tensor((65536,), dtype)):
+        for i in range(65536 // lanes):
+            for j in T.vectorized(lanes):
+                B[i * lanes + j] = A[i * lanes + j]
+
+    # All binary16 inputs include signed zeros, halfway cases, infinities and NaNs.
+    with np.errstate(invalid="ignore"):
+        source = np.arange(65536, dtype="uint16").view("float16").astype("float32")
+    result = tvm_tirx.runtime.tensor(np.empty(source.shape, dtype=np_dtype))
+    tvm_tirx.compile(encode, target="llvm")(tvm_tirx.runtime.tensor(source), result)
+    with np.errstate(over="ignore", invalid="ignore"):
+        expected = source.astype(np_dtype)
+    np.testing.assert_array_equal(result.numpy().view("uint8"), expected.view("uint8"))

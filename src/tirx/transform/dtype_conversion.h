@@ -71,6 +71,8 @@ class FloatConfig {
     kNone = 1U,
     // Both exponent bits and mantissa bits are all ones.
     kAllOnes = 2U,
+    // Only the sign bit is set. Zero is unsigned.
+    kNegativeZero = 3U,
   };
   // The number of exponent bits.
   int exponent;
@@ -145,14 +147,12 @@ class FloatConfig {
           // E4M3 format, not consistent with IEEE-754
           return FloatConfig(4, 3, 7, InftyStyle::kNone, NaNStyle::kAllOnes);
         case DLDataTypeCode::kDLFloat8_e4m3fnuz:
-          // UE4M3 format, not consistent with IEEE-754
-          return FloatConfig(4, 3, 7, InftyStyle::kNone, NaNStyle::kAllOnes);
+          return FloatConfig(4, 3, 8, InftyStyle::kNone, NaNStyle::kNegativeZero);
         case DLDataTypeCode::kDLFloat8_e5m2:
           // UE5M2 format, consistent with IEEE-754
           return FloatConfig(5, 2, 15, InftyStyle::kIEEE, NaNStyle::kIEEE);
         case DLDataTypeCode::kDLFloat8_e5m2fnuz:
-          // UE5M2 format, not consistent with IEEE-754
-          return FloatConfig(5, 2, 15, InftyStyle::kNone, NaNStyle::kAllOnes);
+          return FloatConfig(5, 2, 16, InftyStyle::kNone, NaNStyle::kNegativeZero);
         case DLDataTypeCode::kDLFloat8_e8m0fnu:
           // UE8M0 format, not consistent with IEEE-754
           return FloatConfig(8, 0, 127, InftyStyle::kNone, NaNStyle::kAllOnes);
