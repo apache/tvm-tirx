@@ -864,6 +864,11 @@ class TestFloordivIndex(BaseCompare):
     )
 
     _test_case_params = (
+        TestCase(fld(x * (y + 5) * 10, y * 10 + 50), x),
+        TestCase(fld(x * 20 + 100, x * 10 + 50), 2),
+        TestCase(fld(x * (y + 5) * 10, y * 10 + 51), fld(x * (y + 5) * 10, y * 10 + 51)),
+        TestCase(fld(x * 20 + 101, x * 10 + 50), fld(x * 20 + 101, x * 10 + 50)),
+        TestCase(fld(x * 15 + 75, x * 10 + 50), fld(x * 15 + 75, x * 10 + 50)),
         TestCase(fld(fld(x, 2), 3), fld(x, 6)),
         TestCase(fld(fld(x, 2) + 1, 3), fld(x + 2, 6)),
         TestCase(fld(x - flm(x, 21), 21), fld(x, 21)),
@@ -967,6 +972,11 @@ class TestFloormodIndex(BaseCompare):
     )
 
     _test_case_params = (
+        TestCase(flm(x * (y + 5) * 10, y * 10 + 50), 0),
+        TestCase(flm(x * 20 + 100, x * 10 + 50), 0),
+        TestCase(flm(x * (y + 5) * 10, y * 10 + 51), flm(x * (y + 5) * 10, y * 10 + 51)),
+        TestCase(flm(x * 20 + 101, x * 10 + 50), flm(x * 20 + 101, x * 10 + 50)),
+        TestCase(flm(x * 15 + 75, x * 10 + 50), flm(x * 15 + 75, x * 10 + 50)),
         TestCase(flm(x * 10, 2), 0),
         TestCase(flm(x * 9600, 6400), flm(x * 3200, 6400)),
         TestCase(flm(x * 10 + y, 2), flm(y, 2)),
