@@ -771,6 +771,36 @@ def test_vectorized_intrin1(*, backend_config):
         run_test(*func, "float16")
 
 
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
+@pytest.mark.parametrize("dtype", ["float32", "float16"])
+def test_inverse_hyperbolic_intrin(dtype, *, backend_config):
+    if dtype == "float16" and not have_fp16(tvm_tirx.cuda(0).compute_version):
+        pytest.skip("gpu does not have fp16 support")
+    tol = 1e-2 if dtype == "float16" else 1e-5
+    cases = [
+        (tvm_tirx.tirx.asinh, np.arcsinh, (-2.0, 2.0)),
+        (tvm_tirx.tirx.acosh, np.arccosh, (1.0, 3.0)),
+        (tvm_tirx.tirx.atanh, np.arctanh, (-0.9, 0.9)),
+    ]
+    n = 128
+    for tvm_intrin, np_func, (low, high) in cases:
+        f = sched(tvm_intrin, dtype, n, backend_config=backend_config)
+
+        def run_and_check():
+            dev = tvm_tirx.cuda(0)
+            a_np = np.random.uniform(low, high, size=n).astype(dtype)
+            a = tvm_tirx.runtime.tensor(a_np, dev)
+            b = tvm_tirx.runtime.tensor(np.zeros(shape=(n,)).astype(dtype), dev)
+            f(a, b)
+            expected = np_func(a_np.astype("float32"))
+            tvm_tirx.testing.assert_allclose(
+                b.numpy().astype("float32"), expected, atol=tol, rtol=tol
+            )
+
+        tvm_tirx.testing.run_with_gpu_lock(run_and_check)
+
 def _min_max_module(dtype, form, n=12):
     # One kernel per (dtype, form) computes a 15-row matrix (2 rows for int32), the
     # shape of the host side's test (#31): rows 0-4 min of (A,B), (0,A), (A,0), (nan,A),
