@@ -139,8 +139,11 @@ def callback_rocm_bitcode_path(rocdl_dir=None):
     if rocdl_dir is None:
         rocm_path = find_rocm_path()
         amdgcn_path = f"{rocm_path}/amdgcn/bitcode/"
+        llvm_amdgcn_path = f"{rocm_path}/lib/llvm/amdgcn/bitcode/"
         if exists(amdgcn_path):
             rocdl_dir = amdgcn_path  # starting with rocm 3.9
+        elif exists(llvm_amdgcn_path):
+            rocdl_dir = llvm_amdgcn_path  # starting with rocm 7.14
         else:
             rocdl_dir = "/opt/rocm/lib/"  # until rocm 3.8
 
@@ -164,6 +167,14 @@ def callback_rocm_bitcode_path(rocdl_dir=None):
         "oclc_abi_version_500",
     ]
 
+    # rocm 3.9 dropped irif, rocm 7.14 dropped the daz_opt and correctly_rounded_sqrt files
+    optional_names = {
+        "irif",
+        "oclc_daz_opt_on",
+        "oclc_daz_opt_off",
+        "oclc_correctly_rounded_sqrt_on",
+        "oclc_correctly_rounded_sqrt_off",
+    }
     bitcode_files = []
     for n in bitcode_names:
         p = join(rocdl_dir, n + ".bc")  # rocm >= 3.9
@@ -171,7 +182,7 @@ def callback_rocm_bitcode_path(rocdl_dir=None):
             p = join(rocdl_dir, n + ".amdgcn.bc")
         if exists(p):
             bitcode_files.append(p)
-        elif "isa_version" not in n and n not in {"irif"}:
+        elif "isa_version" not in n and n not in optional_names:
             raise RuntimeError("could not find bitcode " + n)
 
     return tvm_ffi.convert(bitcode_files)
