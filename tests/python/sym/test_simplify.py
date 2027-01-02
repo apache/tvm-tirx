@@ -163,6 +163,18 @@ def test_simplify_uint_floormod_const_scale_divisible():
     tvm_tirx.ir.assert_structural_equal(ana.rewrite_simplify(mod), tirx.const(0, "uint32"))
 
 
+def test_simplify_floormod_negative_divisor_keeps_bound():
+    """`i < 4 and (0 - i) % 4 > 0` must keep the bound `i < 4` (apache/tvm-tirx#325).
+
+    canonical_simplify rewrites the floormod to `i % -4 < 0`, which must not be
+    fed into the aligned upper-bound narrowing rule for a positive divisor.
+    """
+    ana = tvm_tirx.sym.Analyzer()
+    i = tirx.Var("i", "int32")
+    after = ana.simplify(tirx.And(i < 4, tirx.floormod(0 - i, 4) > 0))
+    tvm_tirx.ir.assert_structural_equal(after, tirx.And(i < 4, tirx.floormod(i, -4) < 0))
+
+
 def test_simplify_float_division():
     # Test for the discussion:
     # https://discuss.tvm.apache.org/t/discuss-is-constant-division-to-multiplication-rewrite-in-tvm-necessary/18615

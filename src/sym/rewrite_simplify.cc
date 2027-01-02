@@ -2076,21 +2076,31 @@ UnchangedOr<PrimExpr> RewriteSimplifier::Impl::Mutate_(const prim::AndObj* op,
                                }),
                                y == floordiv(x, c1), c2.Eval()->value == -c1.Eval()->value);
 
-  TVM_TRY_RECURSIVE_REWRITE_IF(x < c1 && floormod(x, c2) < c3,
-                               x < c1 - c2 + c3 && floormod(x, c2) < c3,
-                               c1.Eval()->value % c2.Eval()->value == 0);
+  // Narrow an upper bound of x using an upper bound of floormod(x, c2).
+  //
+  // The new bound can be outside the range of a narrow integer type, so these
+  // rules are only applied to index types.  The aligned rules (c1 or c1 + 1 is a
+  // multiple of c2) are only valid for a positive c2 and c3 < c2: otherwise
+  // c1 - c2 + c3 is larger than c1 and the bound is widened instead.
+  TVM_TRY_RECURSIVE_REWRITE_IF(
+      x < c1 && floormod(x, c2) < c3, x < c1 - c2 + c3 && floormod(x, c2) < c3,
+      IsIndexTypedExpr(x.Eval()) && c2.Eval()->value > 0 && c3.Eval()->value < c2.Eval()->value &&
+          c1.Eval()->value % c2.Eval()->value == 0);
   TVM_TRY_RECURSIVE_REWRITE_IF(
       x < c1 && floormod(x, c2) < c3, x < c1 - floormod(c1, c2) + c3 && floormod(x, c2) < c3,
-      (c1.Eval()->value % c2.Eval()->value + c2.Eval()->value) % c2.Eval()->value >
-          c3.Eval()->value);
+      IsIndexTypedExpr(x.Eval()) &&
+          (c1.Eval()->value % c2.Eval()->value + c2.Eval()->value) % c2.Eval()->value >
+              c3.Eval()->value);
 
-  TVM_TRY_RECURSIVE_REWRITE_IF(x <= c1 && floormod(x, c2) < c3,
-                               x < c1 + 1 - c2 + c3 && floormod(x, c2) < c3,
-                               (c1.Eval()->value + 1) % c2.Eval()->value == 0);
+  TVM_TRY_RECURSIVE_REWRITE_IF(
+      x <= c1 && floormod(x, c2) < c3, x < c1 + 1 - c2 + c3 && floormod(x, c2) < c3,
+      IsIndexTypedExpr(x.Eval()) && c2.Eval()->value > 0 && c3.Eval()->value < c2.Eval()->value &&
+          (c1.Eval()->value + 1) % c2.Eval()->value == 0);
   TVM_TRY_RECURSIVE_REWRITE_IF(
       x <= c1 && floormod(x, c2) < c3, x < c1 + 1 - floormod(c1, c2) + c3 && floormod(x, c2) < c3,
-      (((c1.Eval()->value + 1) % c2.Eval()->value) + c2.Eval()->value) % c2.Eval()->value >
-          c3.Eval()->value);
+      IsIndexTypedExpr(x.Eval()) &&
+          (((c1.Eval()->value + 1) % c2.Eval()->value) + c2.Eval()->value) % c2.Eval()->value >
+              c3.Eval()->value);
 
   TVM_TRY_RECURSIVE_REWRITE(MatchesOneOf(floordiv(x, c2) == c1 && floormod(x, c2) < c3,
                                          floormod(x, c2) < c3 && floordiv(x, c2) == c1),
