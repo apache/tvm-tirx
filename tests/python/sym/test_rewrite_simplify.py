@@ -1385,6 +1385,8 @@ class TestComparisons(BaseCompare):
         tvm_tirx.tirx.Var("y", "int32"),
         tvm_tirx.tirx.Var("z", "int32"),
     )
+    x_i8 = tvm_tirx.tirx.Var("x_i8", "int8")
+    x_i16 = tvm_tirx.tirx.Var("x_i16", "int16")
 
     _test_case_params = (
         # const int bound
@@ -1522,6 +1524,35 @@ class TestComparisons(BaseCompare):
         # No change if the floormod cannot help narrow the upper bound
         TestCase(tirx.all(x < 16, flm(x, 5) < 2), tirx.all(x < 16, flm(x, 5) < 2)),
         TestCase(tirx.all(x <= 15, flm(x, 5) < 2), tirx.all(x <= 15, flm(x, 5) < 2)),
+        # The aligned rules must not widen the bound for a negative divisor
+        # (apache/tvm-tirx#325)
+        TestCase(tirx.all(x < 4, flm(x, -4) < 0), tirx.all(x < 4, flm(x, -4) < 0)),
+        TestCase(tirx.all(x <= 3, flm(x, -4) < 0), tirx.all(x <= 3, flm(x, -4) < 0)),
+        TestCase(tirx.all(x < -12, flm(x, -4) < -2), tirx.all(x < -14, flm(x, -4) < -2)),
+        # ... or when the floormod bound is not below the divisor
+        TestCase(tirx.all(x < 4, flm(x, 2) < 3), x < 4),
+        TestCase(tirx.all(x <= 3, flm(x, 2) < 3), x <= 3),
+        # No narrowing for non-index types, where the new bound can overflow
+        TestCase(
+            tirx.all(x_i8 < T.int8(-126), flm(x_i8, T.int8(7)) < T.int8(1)),
+            tirx.all(x_i8 < T.int8(-126), flm(x_i8, T.int8(7)) < T.int8(1)),
+        ),
+        TestCase(
+            tirx.all(x_i8 <= T.int8(-127), flm(x_i8, T.int8(7)) < T.int8(1)),
+            tirx.all(x_i8 <= T.int8(-127), flm(x_i8, T.int8(7)) < T.int8(1)),
+        ),
+        TestCase(
+            tirx.all(x_i8 < T.int8(-120), flm(x_i8, T.int8(100)) < T.int8(1)),
+            tirx.all(x_i8 < T.int8(-120), flm(x_i8, T.int8(100)) < T.int8(1)),
+        ),
+        TestCase(
+            tirx.all(x_i8 <= T.int8(-121), flm(x_i8, T.int8(100)) < T.int8(1)),
+            tirx.all(x_i8 <= T.int8(-121), flm(x_i8, T.int8(100)) < T.int8(1)),
+        ),
+        TestCase(
+            tirx.all(x_i16 < T.int16(4), flm(x_i16, T.int16(2)) < T.int16(3)),
+            tirx.all(x_i16 < T.int16(4), flm(x_i16, T.int16(2)) < T.int16(3)),
+        ),
         # Merge a known floordiv and an upper bound of floormod into a value range
         TestCase(
             tirx.all(fld(x, 10) == 5, flm(x, 10) < 7),
