@@ -24,6 +24,7 @@
 #include <tvm/ffi/extra/structural_visit.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/analysis.h>
+#include <tvm/ir/function.h>
 #include <tvm/ir/prim/op.h>
 #include <tvm/ir/unique_name_supply.h>
 #include <tvm/target/target.h>
@@ -510,14 +511,19 @@ Stmt AllocateTemporary(const TensorVar& tensor, const WorkspacePlan::Buffer& buf
 
 Function WithCleanup(Function func, GlobalVar inner, int count) {
   Stmts stmts;
+  // The worker can return an owned value before cudaFreeAsync fails. Keep it in
+  // the wrapper's managed frame so either error path releases it.
+  Var pending("pending_result", PtrType::VoidPtrType());
+  stmts.push_back(Bind(pending, Call(pending->ty, alloc_any_frame_op(), {IntImm::Int64(1)})));
   auto slots = Stack(&stmts, "allocations", PrimType::UInt(64), count * 2);
   for (int i = 0; i < count; ++i) {
     stmts.push_back(TensorStore(slots, {2 * i}, IntImm(PrimType::UInt(64), 0)));
   }
   Args args(func->params.begin(), func->params.end());
+  args.Set(3, pending);
   args.push_back(slots.data());
-  PrimVar result("status", PrimType::Int(32));
-  stmts.push_back(Bind(result, Call(result.ty(), inner, args)));
+  PrimVar worker_status("worker_status", PrimType::Int(32));
+  stmts.push_back(Bind(worker_status, Call(worker_status.ty(), inner, args)));
   // Release every successful allocation. Never replace the body's primary error.
   auto error = Stack(&stmts, "release_error", PrimType::Int(32));
   stmts.push_back(TensorStore(error, {0}, IntImm::Int32(0)));
@@ -530,8 +536,13 @@ Function WithCleanup(Function func, GlobalVar inner, int count) {
                   If(TensorLoad(error, {0}) == 0, TensorStore(error, {0}, status))};
     stmts.push_back(If(ptr != 0, SeqStmt(release)));
   }
-  stmts.push_back(If(result != 0, Fail()));
+  stmts.push_back(If(worker_status != 0, Fail()));
   CheckStatus(&stmts, API::kRuntime, "cudaFreeAsync", TensorLoad(error, {0}));
+  // Transfer the entire tagged result to the caller after the last fallible operation.
+  auto field = IntImm::Int32(kTVMFFIAnyValue);
+  auto value = Call(AnyType(), abi_field_get_op(), {pending, IntImm::Int32(0), field});
+  stmts.push_back(Evaluate(Call(PrimType::Int(32), abi_field_set_op(),
+                                {func->params[3], IntImm::Int32(0), field, value})));
   stmts.push_back(Return(IntImm::Int32(0)));
   return RenewDef(Function(func->params, SeqStmt(stmts), func->ret_type, func->attrs, func->loc));
 }
@@ -551,6 +562,8 @@ class HostLowerer : public StmtExprMutator {
     Var storage("workspace", PtrType(PrimType::UInt(64)));
     if (count) {
       TVM_FFI_CHECK(func->GetAttr(tvm::attr::kGlobalSymbol) &&
+                        func->GetAttr(tvm::attr::kCallingConv) == CallingConv::kCPackedFunc &&
+                        func->params.size() == 4 &&
                         func->ret_type.as_or_throw<PrimType>() == PrimType::Int(32),
                     ValueError)
           << "Standalone CUDA workspace requires a packed entry";

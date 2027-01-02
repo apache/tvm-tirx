@@ -363,12 +363,73 @@ def _lower_host(wrapper, images):
         target, mod, target_to_bind=target
     )
     host, devices = _split_host_device_modules(pipeline(mod))
-    assert not devices and "call_ffi_kernel" in host.script()
+    assert not devices
+    if images:
+        assert "call_ffi_kernel" in host.script()
     lowered = LowerCUDAHostLaunch(images)(host)
     assert tvm_tirx.tirx.analysis.check_well_formed(lowered)
     assert "call_ffi_kernel" not in lowered.script()
     assert "cuda_check" not in lowered.script()
     return finalize_host()(lowered)
+
+
+@pytest.mark.parametrize("host", ["c", "llvm"])
+def test_workspace_cleanup_discards_result(host, tmp_path):
+    """A failed free must release the worker's result and preserve any earlier error."""
+    if host == "llvm" and not tvm_tirx.runtime.enabled("llvm"):
+        pytest.skip("LLVM is unavailable")
+    cc = shutil.which("cc")
+    if cc is None:
+        pytest.skip("A C compiler is required")
+
+    @T.function
+    def pipeline(value: T.Any, fail: T.bool) -> T.Any:
+        _tmp = T.alloc_tensor(ty_args=[T.Tensor((1,), T.float32)])
+        assert not fail, ("ValueError", ["worker failed"])
+        return value
+
+    # Fail the first three frees, then let the same entry recover. No GPU is needed.
+    stub = tmp_path / ("cuda_runtime_api.h" if host == "c" else "runtime.c")
+    stub.write_text(
+        """
+        #include <stdlib.h>
+        int cudaGetDevice(int* device) { *device = 0; return 0; }
+        int cudaMallocAsync(void** ptr, size_t n, void* stream) {
+          *ptr = malloc(n);
+          return *ptr == NULL;
+        }
+        int cudaFreeAsync(void* ptr, void* stream) {
+          static int calls;
+          free(ptr);
+          return ++calls <= 3;
+        }
+        const char* cudaGetErrorString(int status) { return "injected failure"; }
+        """,
+        encoding="utf-8",
+    )
+    lowered = _lower_host(pipeline, b"")
+    mod = tvm_tirx.codegen.build_module(lowered, tvm_tirx.target.Target(host))
+    path = tmp_path / "pipeline.so"
+    tvm_tirx.codegen.Executable(mod).export_library(
+        path,
+        cc=cc,
+        addons=[str(stub)] if host == "llvm" else [],
+        options=[f"-I{tmp_path}", "-fvisibility=hidden", "-fno-strict-aliasing"],
+    )
+    run = tvm_ffi.load_module(path)["pipeline"]
+    value = tvm_ffi.convert([42])
+    count = tvm_tirx.testing.object_use_count(value)
+    with pytest.raises(ValueError, match="worker failed"):
+        run(value, True)
+    assert tvm_tirx.testing.object_use_count(value) == count
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="cudaFreeAsync"):
+            run(value, False)
+        assert tvm_tirx.testing.object_use_count(value) == count
+    assert run(value, False).same_as(value)
+    assert tvm_tirx.testing.object_use_count(value) == count
+    assert run(42, False) == 42
+    assert run(None, False) is None
 
 
 def test_validate_block_before_launch_operands():
